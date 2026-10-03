@@ -5,21 +5,45 @@
 // open question (does Handler read Registry directly, or only via
 // Backend Info?) before filling this in.
 package handler
+import (
+	"errors"
+    "net/http"
+    "sync"
 
-import "net/http"
+    "snix/proxy/registry"
 
+)
 type Handler struct {
-	// TODO: reference to whatever Handler reads from (Registry directly,
-	// or Backend Info + Inferred Backend Check as drawn)
+	// TODO: reference to whatever Handler reads from (Registry directly)
+	reg *registry.Registry
+	mu sync.Mutex
+	next int 
 }
 
-func New() *Handler {
-	// TODO
-	panic("TODO")
+func New(reg *registry.Registry) *Handler {
+		return &Handler{reg:reg}
 }
 
 // Decide returns the chosen backend id for this request.
-func (h *Handler) Decide(req *http.Request) (string, error) {
-	// TODO
-	panic("TODO")
+func (h *Handler) Decide(req *http.Request) (registry.Backend, error) {
+	backends:= h.reg.All()
+	
+	out := make([]registry.Backend,0,len(backends))
+	for _,x:=range backends{
+		if(x.Healthy){
+			out=append(out,x)
+		}
+	}
+	if(len(out)==0){
+		return registry.Backend{}, errors.New("No healthy backends")
+
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	index:=h.next %len(out)
+	h.next++
+	
+	return out[index],nil
+
+	
 }

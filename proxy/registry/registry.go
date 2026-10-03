@@ -33,6 +33,19 @@ func New() *Registry {
 	}
 }
 
+// Add registers a backend, starting it healthy. Called at startup for
+// now (static config); later this is where Docker-discovered backends
+// get added at runtime too.
+func (r *Registry) Add(id, address string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.backends[id] = &Backend{
+		ID:      id,
+		Address: address,
+		Healthy: true,
+	}
+}
+
 // Get returns a snapshot of one backend's current state.
 func (r *Registry) Get(id string) (Backend, bool) {
 	r.mu.RLock()
