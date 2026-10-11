@@ -1,16 +1,14 @@
-```
- ████  █   █  █████  █   █
-█      ██  █    █    █   █
-█      █ █ █    █     █ █
- ███   █  ██    █      █
-    █  █   █    █     █ █
-    █  █   █    █    █   █
-████   █   █  █████  █   █
-```
+<div align="center">
 
-<img src="logo.png" alt="snix logo" width="120">
+<img src="logo.png" alt="snix logo" width="64">
 
-Reverse proxy — design
+<img src="snix-title.svg" alt="SNIX" width="220">
+
+*Reverse proxy — design*
+
+</div>
+
+---
 
 ## What it does
 
@@ -26,8 +24,6 @@ Adaptive reverse proxy in Go. Routes each request to the healthiest, fastest bac
 **Result:** p99 78ms vs round robin's 182ms, same degraded-backend scenario — see Benchmark.
 
 ## Component diagram
-
-
 
 ```mermaid
 flowchart TB

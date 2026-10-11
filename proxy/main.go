@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 
 	"snix/proxy/backendinfo"
@@ -9,6 +10,16 @@ import (
 	"snix/proxy/listener"
 	"snix/proxy/registry"
 )
+
+const banner = "\033[92m" +
+	` ████  █   █  █████  █   █` + "\n" +
+	`█      ██  █    █    █   █` + "\n" +
+	`█      █ █ █    █     █ █` + "\n" +
+	` ███   █  ██    █      █` + "\n" +
+	`    █  █   █    █     █ █` + "\n" +
+	`    █  █   █    █    █   █` + "\n" +
+	`████   █   █  █████  █   █` + "\n" +
+	"\033[0m"
 
 func main() {
 	addr := flag.String("listen", ":8090", "proxy listen address")
@@ -25,5 +36,6 @@ func main() {
 	h := handler.New(reg, info)
 	l := listener.New(*addr, h, info)
 
+	fmt.Print(banner)
 	log.Fatal(l.Serve())
 }
