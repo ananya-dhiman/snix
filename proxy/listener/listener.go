@@ -11,22 +11,25 @@ import (
 	"net/http"
 	"time"
 
+	"snix/proxy/backendinfo"
 	"snix/proxy/handler"
 )
 
 type Listener struct {
 	addr string
 	h    *handler.Handler
+	info *backendinfo.BackendInfo
 
 	transport      *http.Transport
 	requestTimeout time.Duration
 }
 
-func New(addr string, h *handler.Handler) *Listener {
+func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo) *Listener {
 	connectTimeout := 2 * time.Second
 	return &Listener{
 		addr: addr,
 		h:    h,
+		info: info,
 		transport: &http.Transport{
 			DialContext: (&net.Dialer{
 				Timeout: connectTimeout,
@@ -54,7 +57,10 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.URL.Host = backend.Address
 	outReq.RequestURI = "" // required when reusing an inbound request as an outbound one
 
+	l.info.Start(backend.ID) // Start recording 
+	start := time.Now()
 	resp, err := l.transport.RoundTrip(outReq)
+	l.info.Record(backend.ID, r.URL.Path, time.Since(start))  // End recordidng and add to register
 	if err != nil {
 		// Failure mode: backend dies mid-request / connect or request timeout fires.
 		http.Error(w, "backend unreachable", http.StatusBadGateway)

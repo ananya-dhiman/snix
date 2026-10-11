@@ -1,49 +1,49 @@
 // Package handler is the Proxy Handler: given a request and the
-// current backend state, produces the routing decision. This is where
-// the LB signal-source decision (backend-reported load vs
-// proxy-inferred latency) actually gets used — resolve the README's
-// open question (does Handler read Registry directly, or only via
-// Backend Info?) before filling this in.
+// current backend state, produces the routing decision.
 package handler
+
 import (
 	"errors"
-    "net/http"
-    "sync"
+	"math"
+	"net/http"
 
-    "snix/proxy/registry"
-
+	"snix/proxy/backendinfo"
+	"snix/proxy/registry"
 )
+
 type Handler struct {
-	// TODO: reference to whatever Handler reads from (Registry directly)
-	reg *registry.Registry
-	mu sync.Mutex
-	next int 
+	reg  *registry.Registry
+	info *backendinfo.BackendInfo
 }
 
-func New(reg *registry.Registry) *Handler {
-		return &Handler{reg:reg}
+func New(reg *registry.Registry, info *backendinfo.BackendInfo) *Handler {
+	return &Handler{reg: reg, info: info}
 }
 
-// Decide returns the chosen backend id for this request.
+// Decide returns the healthy backend with the lowest Score for this
+// request's route.
 func (h *Handler) Decide(req *http.Request) (registry.Backend, error) {
-	backends:= h.reg.All()
-	
-	out := make([]registry.Backend,0,len(backends))
-	for _,x:=range backends{
-		if(x.Healthy){
-			out=append(out,x)
+	backends := h.reg.All()
+
+	out := make([]registry.Backend, 0, len(backends))
+	for _, x := range backends {
+		if x.Healthy {
+			out = append(out, x)
 		}
 	}
-	if(len(out)==0){
-		return registry.Backend{}, errors.New("No healthy backends")
-
+	if len(out) == 0 {
+		return registry.Backend{}, errors.New("no healthy backends")
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	index:=h.next %len(out)
-	h.next++
-	
-	return out[index],nil
 
-	
+	lowest := math.Inf(1)
+	var best registry.Backend
+	for _, a := range out {
+		currScore := h.info.Score(a.ID, req.URL.Path)
+		if currScore < lowest {
+			lowest = currScore
+			best = a
+		}
+	}
+
+	return best, nil
 }
