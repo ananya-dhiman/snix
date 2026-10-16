@@ -6,6 +6,7 @@
 package backendinfo
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -21,12 +22,14 @@ type BackendInfo struct {
 
 	outstanding  map[string]int
 	routeLatency map[string]map[string]*routeStat
+	attempts     map[string]int // ever tried at all, regardless of outcome
 }
 
 func New() *BackendInfo {
 	return &BackendInfo{
 		outstanding:  make(map[string]int),
 		routeLatency: make(map[string]map[string]*routeStat),
+		attempts:     make(map[string]int),
 	}
 }
 
@@ -35,8 +38,8 @@ func New() *BackendInfo {
 func (b *BackendInfo) Start(backendID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.outstanding[backendID]++;
-
+	b.outstanding[backendID]++
+	b.attempts[backendID]++
 }
 
 // Fail marks the request finished without touching the latency
@@ -115,17 +118,25 @@ func (b *BackendInfo) Score(backendID, route string) float64 {
 	return latency * float64(b.outstanding[backendID]+1)
 }
 
-// backendAverage is backendID's mean ewma across all its routes, or 0
-// if it has none yet (new backend — don't penalize it).
+// backendAverage is backendID's mean ewma across all its routes.
+// Two different "no data" cases, deliberately not treated the same:
+//   - never attempted at all -> 0 (new backend, give it a chance)
+//   - attempted, but never once succeeded -> +Inf (it has had its
+//     chance and failed every time — must not look like the fastest
+//     backend in the fleet just because Fail() never recorded a
+//     latency for it)
 // Caller must hold b.mu; this does not lock (Mutex isn't reentrant).
 func (b *BackendInfo) backendAverage(backendID string) float64 {
 	perBackend, ok := b.routeLatency[backendID]
-	if !ok || len(perBackend) == 0 {
+	if ok && len(perBackend) > 0 {
+		var sum float64
+		for _, stat := range perBackend {
+			sum += stat.ewma
+		}
+		return sum / float64(len(perBackend))
+	}
+	if b.attempts[backendID] == 0 {
 		return 0
 	}
-	var sum float64
-	for _, stat := range perBackend {
-		sum += stat.ewma
-	}
-	return sum / float64(len(perBackend))
+	return math.Inf(1)
 }
