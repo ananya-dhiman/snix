@@ -5,6 +5,7 @@ package listener
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -64,20 +65,32 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp, err := l.transport.RoundTrip(outReq)
 	latency := time.Since(start)
-	// Observe sees every outcome, success or failure — it's the
-	// state machine's only entry point. Record (below) deliberately
-	// does not see failures, so the two calls stay independent.
-	l.hc.Observe(backend.ID, latency, err)
+
 	if err != nil {
 		// Failure mode: backend dies mid-request / connect or request timeout fires.
 		// A fast failure must not read as a fast, healthy response —
 		// Fail() drops the in-flight count without touching the
 		// latency estimate that Record() would have fed.
 		l.info.Fail(backend.ID)
+		l.hc.Observe(backend.ID, latency, err)
 		http.Error(w, "backend unreachable", http.StatusBadGateway)
 		return
 	}
-	l.info.Record(backend.ID, r.URL.Path, latency)
+
+	// A 502/503/504 is a successful connection carrying bad news —
+	// err is nil here even though the backend is failing. Without
+	// this check, a backend erroring on every request would never
+	// trip probation, since Observe only ever saw err == nil.
+	backendFailed := resp.StatusCode == http.StatusBadGateway ||
+		resp.StatusCode == http.StatusServiceUnavailable ||
+		resp.StatusCode == http.StatusGatewayTimeout
+	if backendFailed {
+		l.info.Fail(backend.ID)
+		l.hc.Observe(backend.ID, latency, fmt.Errorf("backend returned %d", resp.StatusCode))
+	} else {
+		l.info.Record(backend.ID, r.URL.Path, latency)
+		l.hc.Observe(backend.ID, latency, nil)
+	}
 	defer resp.Body.Close()
 
 	for k, vv := range resp.Header {
