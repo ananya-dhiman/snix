@@ -1,12 +1,14 @@
-// Package healthcheck is the Inferred Backend Check component:
-// latency-induced probation. A backend that keeps responding slowly or
-// failing gets pulled from rotation, then retried later with small
-// test traffic (half-open), per "The Tail at Scale" and the Netflix
-// Ribbon WeightedResponseTimeRule failure mode (fast health check,
-// slow real work).
+// Package healthcheck is the Inferred Backend Check component: error-
+// triggered probation. A backend that keeps failing outright (not
+// just responding slowly — Score already demotes slow backends
+// continuously, and a slow-enough backend eventually times out into
+// an error anyway) gets pulled from rotation, then retried later with
+// one test request (half-open), per "The Tail at Scale" and the
+// Netflix Ribbon WeightedResponseTimeRule failure mode.
 package healthcheck
 
 import (
+	"sync"
 	"time"
 
 	"snix/proxy/registry"
@@ -15,45 +17,137 @@ import (
 // Check tracks per-backend health and drives the probation state
 // machine: healthy -> probation -> half-open -> healthy or dead.
 //
-// Design questions to answer before writing the body (your call, not
-// prescribed):
-//   - What state does one backend need? At minimum: which of the
-//     named states it's in, and whatever counters/timestamps decide
-//     when it moves between them.
-//   - What trips healthy -> probation? The package doc below already
-//     commits to "latency-induced probation" (slow OR failing), per
-//     the design page's "circuit breaker + half-open retry" decision
-//     and the signals table in notes/Network/proxy.md — consecutive
-//     failures and success-rate-vs-peers are both on that table, each
-//     with a named false-positive risk you already wrote down there.
-//     Re-read that table before picking one.
-//   - What does probation -> half-open look like, and what decides
-//     half-open -> healthy vs half-open -> probation again? ("small
-//     test traffic" per the doc comment — how much is small?)
-//   - Does a backend in probation get removed from rotation entirely,
-//     or just scored worse? (Removing entirely is what SetHealthy
-//     does today — Decide() already filters on it.)
-//   - Observe is called on every request, success or failure, so its
-//     body is the state machine's only entry point. Keep it cheap —
-//     it's in the hot path, same constraint as Score.
+// Design, decided:
+//   - healthy -> probation: 3 consecutive connection errors (err !=
+//     nil on Observe). Pure error count, no latency comparison — a
+//     backend that's merely slow doesn't need this path, Score
+//     already handles it, and anything slow enough to matter times
+//     out into an error on its own (Listener's requestTimeout).
+//   - probation: the next 20 requests to this backend are the trial.
+//     >= 80% succeed -> healthy (reset counters). Otherwise -> dead.
+//   - dead -> half_open: after a cooldown has elapsed. Healthy()
+//     returning true once the cooldown's up (even though state is
+//     still "dead") is what lets Decide() route one real request to
+//     it again — that request IS the half-open test, no separate
+//     ticker needed.
+//   - half_open: that one test request's outcome decides everything.
+//     Success -> healthy. Failure -> dead, cooldown restarts.
+//
+// Design still yours to fill in (Observe and Healthy's bodies):
+//   - Probation routing: treat probation like healthy for routing
+//     purposes (still gets traffic — that traffic IS the trial), only
+//     dead is actually excluded via SetHealthy(false). Known
+//     limitation to keep in mind while writing Observe: Fail() never
+//     touches the latency estimate, so Score does not get worse just
+//     because a backend is erroring during probation — probation
+//     measures, it does not protect. Protection only starts at dead.
+//   - Observe is called on every request, success or failure, so it's
+//     the state machine's only entry point. Keep it cheap — it's in
+//     the hot path, same constraint as Score.
+//   - half_open isn't a stored state — Healthy() returning true once
+//     dead's cooldown has elapsed is what lets Decide() route one
+//     real request to it again; that request IS the half-open test.
+type healthState int
+
+const (
+	stateHealthy healthState = iota
+	stateProbation
+	stateDead
+)
+
+// cooldown is how long a dead backend sits out before the next real
+// request to it is allowed through as the half-open test.
+const cooldown = 10 * time.Second
+
+// backendState is one backend's probation bookkeeping.
+type backendState struct {
+	state healthState
+
+	continuousErrors int 
+
+	probationSeen int 
+	probationGood int 
+
+	lastTransition time.Time 
+}
+
 type Check struct {
-	reg *registry.Registry
-	// TODO: your per-backend state (map[string]*yourStateType, + a
-	// mutex, following backendinfo's pattern of copy-free internal
-	// maps guarded by one lock).
+	mu       sync.Mutex
+	reg      *registry.Registry
+	backends map[string]*backendState
 }
 
 func New(reg *registry.Registry) *Check {
-	// TODO: initialize your per-backend state map(s).
-	panic("TODO")
+	return &Check{
+		reg:      reg,
+		backends: make(map[string]*backendState),
+	}
 }
 
 // Observe feeds a completed request's outcome in and updates the
 // backend's probation state, writing the result to the Registry via
 // c.reg.SetHealthy — Decide() reads that flag already, so Handler
 // needs no changes once this writes to it correctly.
+//
+// latency is unused by the probation trigger itself (see package doc)
+// but is part of the fixed signature — Listener passes it regardless.
 func (c *Check) Observe(backendID string, latency time.Duration, err error) {
-	// TODO
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s, ok := c.backends[backendID]
+	if !ok {
+		s = &backendState{}
+		c.backends[backendID] = s
+	}
+
+	switch s.state {
+	case stateHealthy:
+		if err != nil {
+			s.continuousErrors++
+			if s.continuousErrors == 3 {
+				s.state = stateProbation
+				s.probationSeen = 0
+				s.probationGood = 0
+				s.lastTransition = time.Now()
+			}
+		} else {
+			s.continuousErrors = 0
+		}
+
+	case stateProbation:
+		if err == nil {
+			s.probationGood++
+		}
+		s.probationSeen++
+
+		if s.probationSeen >= 20 {
+			successRate := float64(s.probationGood) / float64(s.probationSeen) * 100
+			if successRate < 80 {
+				s.state = stateDead
+				c.reg.SetHealthy(backendID, false)
+			} else {
+				s.state = stateHealthy
+				s.continuousErrors = 0
+			}
+			s.probationSeen = 0
+			s.probationGood = 0
+			s.lastTransition = time.Now()
+		}
+
+	case stateDead:
+		// Decide() only routes here at all once Healthy() has already
+		// decided the cooldown elapsed — so this call IS the
+		// half-open test, even though s.state still reads "dead".
+		// One request, one verdict, no counters.
+		if err == nil {
+			s.state = stateHealthy
+			s.continuousErrors = 0
+			c.reg.SetHealthy(backendID, true)
+		}
+		// err != nil: stays dead, cooldown restarts either way.
+		s.lastTransition = time.Now()
+	}
 }
 
 // Healthy reports whether a backend should currently receive traffic.
@@ -61,6 +155,15 @@ func (c *Check) Observe(backendID string, latency time.Duration, err error) {
 // SetHealthy from Observe — this method is here for anything that
 // wants to ask Check directly instead of going through Registry.)
 func (c *Check) Healthy(backendID string) bool {
-	// TODO
-	panic("TODO")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s, ok := c.backends[backendID]
+	if !ok {
+		return true // never observed yet, no reason to exclude it
+	}
+	if s.state != stateDead {
+		return true
+	}
+	return time.Since(s.lastTransition) > cooldown
 }
