@@ -36,7 +36,17 @@ func (b *BackendInfo) Start(backendID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.outstanding[backendID]++;
-	
+
+}
+
+// Fail marks the request finished without touching the latency
+// estimate. Call after RoundTrip returns an error (connect/timeout/
+// reset), instead of Record — a fast failure (e.g. connection
+// refused) must not look like a fast, healthy response to Score.
+func (b *BackendInfo) Fail(backendID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.outstanding[backendID]--
 }
 
 // Record marks the request finished and updates the (backend, route)

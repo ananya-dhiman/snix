@@ -57,15 +57,23 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.URL.Host = backend.Address
 	outReq.RequestURI = "" // required when reusing an inbound request as an outbound one
 
-	l.info.Start(backend.ID) // Start recording 
+	l.info.Start(backend.ID)
 	start := time.Now()
 	resp, err := l.transport.RoundTrip(outReq)
-	l.info.Record(backend.ID, r.URL.Path, time.Since(start))  // End recordidng and add to register
+	latency := time.Since(start)
+	// TODO(healthcheck): once Check exists, call
+	// l.hc.Observe(backend.ID, latency, err) here too — Observe needs
+	// to see failures, Record (below) deliberately does not.
 	if err != nil {
 		// Failure mode: backend dies mid-request / connect or request timeout fires.
+		// A fast failure must not read as a fast, healthy response —
+		// Fail() drops the in-flight count without touching the
+		// latency estimate that Record() would have fed.
+		l.info.Fail(backend.ID)
 		http.Error(w, "backend unreachable", http.StatusBadGateway)
 		return
 	}
+	l.info.Record(backend.ID, r.URL.Path, latency)
 	defer resp.Body.Close()
 
 	for k, vv := range resp.Header {
