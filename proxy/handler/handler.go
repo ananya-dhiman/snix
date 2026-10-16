@@ -8,26 +8,31 @@ import (
 	"net/http"
 
 	"snix/proxy/backendinfo"
+	"snix/proxy/healthcheck"
 	"snix/proxy/registry"
 )
 
 type Handler struct {
 	reg  *registry.Registry
 	info *backendinfo.BackendInfo
+	hc   *healthcheck.Check
 }
 
-func New(reg *registry.Registry, info *backendinfo.BackendInfo) *Handler {
-	return &Handler{reg: reg, info: info}
+func New(reg *registry.Registry, info *backendinfo.BackendInfo, hc *healthcheck.Check) *Handler {
+	return &Handler{reg: reg, info: info, hc: hc}
 }
 
 // Decide returns the healthy backend with the lowest Score for this
-// request's route.
+// request's route. "Healthy" is decided by hc, not registry.Backend's
+// own flag directly — hc.Healthy accounts for a dead backend whose
+// cooldown has elapsed, which Decide must let through as the
+// half-open test.
 func (h *Handler) Decide(req *http.Request) (registry.Backend, error) {
 	backends := h.reg.All()
 
 	out := make([]registry.Backend, 0, len(backends))
 	for _, x := range backends {
-		if x.Healthy {
+		if h.hc.Healthy(x.ID) {
 			out = append(out, x)
 		}
 	}

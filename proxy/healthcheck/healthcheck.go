@@ -33,20 +33,20 @@ import (
 //   - half_open: that one test request's outcome decides everything.
 //     Success -> healthy. Failure -> dead, cooldown restarts.
 //
-// Design still yours to fill in (Observe and Healthy's bodies):
-//   - Probation routing: treat probation like healthy for routing
-//     purposes (still gets traffic — that traffic IS the trial), only
-//     dead is actually excluded via SetHealthy(false). Known
-//     limitation to keep in mind while writing Observe: Fail() never
-//     touches the latency estimate, so Score does not get worse just
-//     because a backend is erroring during probation — probation
-//     measures, it does not protect. Protection only starts at dead.
-//   - Observe is called on every request, success or failure, so it's
-//     the state machine's only entry point. Keep it cheap — it's in
-//     the hot path, same constraint as Score.
-//   - half_open isn't a stored state — Healthy() returning true once
-//     dead's cooldown has elapsed is what lets Decide() route one
-//     real request to it again; that request IS the half-open test.
+// All decided and implemented below. Two things worth remembering,
+// not obvious from the code alone:
+//   - Probation does not protect, only measures. Fail() never touches
+//     the latency estimate, so Score does not get worse just because
+//     a backend is erroring during probation — it keeps its traffic
+//     share through the whole 20-request trial. Protection (full
+//     exclusion) only starts at dead.
+//   - Healthy() returning true for a dead-but-cooldown-expired backend
+//     is not a guaranteed single probe. Decide() calls Healthy() on
+//     every candidate while building its list, and Healthy() has no
+//     side effect — under concurrent load, more than one in-flight
+//     request can see "eligible" before the first one's Observe call
+//     flips the state back. Accepted gap for this scope: "probably
+//     about one test request," not "exactly one."
 type healthState int
 
 const (
@@ -85,9 +85,10 @@ func New(reg *registry.Registry) *Check {
 }
 
 // Observe feeds a completed request's outcome in and updates the
-// backend's probation state, writing the result to the Registry via
-// c.reg.SetHealthy — Decide() reads that flag already, so Handler
-// needs no changes once this writes to it correctly.
+// backend's probation state. It also writes dead/alive through to the
+// Registry via c.reg.SetHealthy, kept in sync for visibility — but
+// Decide() asks c.Healthy directly, not the Registry flag, since only
+// Healthy() knows about the cooldown override.
 //
 // latency is unused by the probation trigger itself (see package doc)
 // but is part of the fixed signature — Listener passes it regardless.
@@ -151,9 +152,9 @@ func (c *Check) Observe(backendID string, latency time.Duration, err error) {
 }
 
 // Healthy reports whether a backend should currently receive traffic.
-// (Decide() currently reads registry.Backend.Healthy directly, set via
-// SetHealthy from Observe — this method is here for anything that
-// wants to ask Check directly instead of going through Registry.)
+// Decide() calls this directly (not registry.Backend.Healthy) because
+// this is the only place that knows a dead backend's cooldown has
+// elapsed and it should be let through once as the half-open test.
 func (c *Check) Healthy(backendID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()

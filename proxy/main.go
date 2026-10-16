@@ -7,6 +7,7 @@ import (
 
 	"snix/proxy/backendinfo"
 	"snix/proxy/handler"
+	"snix/proxy/healthcheck"
 	"snix/proxy/listener"
 	"snix/proxy/registry"
 )
@@ -33,8 +34,9 @@ func main() {
 	reg.Add("backend-2", "localhost:9002")
 
 	info := backendinfo.New()
-	h := handler.New(reg, info)
-	l := listener.New(*addr, h, info)
+	hc := healthcheck.New(reg)
+	h := handler.New(reg, info, hc)
+	l := listener.New(*addr, h, info, hc)
 
 	fmt.Print(banner)
 	log.Fatal(l.Serve())

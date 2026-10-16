@@ -13,23 +13,26 @@ import (
 
 	"snix/proxy/backendinfo"
 	"snix/proxy/handler"
+	"snix/proxy/healthcheck"
 )
 
 type Listener struct {
 	addr string
 	h    *handler.Handler
 	info *backendinfo.BackendInfo
+	hc   *healthcheck.Check
 
 	transport      *http.Transport
 	requestTimeout time.Duration
 }
 
-func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo) *Listener {
+func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *healthcheck.Check) *Listener {
 	connectTimeout := 2 * time.Second
 	return &Listener{
 		addr: addr,
 		h:    h,
 		info: info,
+		hc:   hc,
 		transport: &http.Transport{
 			DialContext: (&net.Dialer{
 				Timeout: connectTimeout,
@@ -61,9 +64,10 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp, err := l.transport.RoundTrip(outReq)
 	latency := time.Since(start)
-	// TODO(healthcheck): once Check exists, call
-	// l.hc.Observe(backend.ID, latency, err) here too — Observe needs
-	// to see failures, Record (below) deliberately does not.
+	// Observe sees every outcome, success or failure — it's the
+	// state machine's only entry point. Record (below) deliberately
+	// does not see failures, so the two calls stay independent.
+	l.hc.Observe(backend.ID, latency, err)
 	if err != nil {
 		// Failure mode: backend dies mid-request / connect or request timeout fires.
 		// A fast failure must not read as a fast, healthy response —
