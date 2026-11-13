@@ -49,6 +49,62 @@ func (h *Handler) Decide(req *http.Request) (registry.Backend, error) {
 			best = a
 		}
 	}
+	if math.IsInf(lowest, 1) {
+		return registry.Backend{}, errors.New("every healthy backend scores +Inf")
+	} //Incase no backend is healthy
+
+	return best, nil
+}
+
+// DecideFallback returns the best healthy backend for this request's
+// route, excluding excludeID (the backend already chosen as primary)
+// — the second attempt a hedge races against.
+//
+// Same ranking as Decide, with one extra gate: if half the pool or
+// more is dead or in probation, it refuses to pick anything. A hedge
+// into a failing pool adds load to backends that are already losing,
+// and the spare capacity that makes hedging pay off isn't there.
+//
+// Decide can never refuse — the request has to go somewhere.
+// DecideFallback can, because declining only means "no hedge this
+// time," not a failed request. That asymmetry is why the gate lives
+// here and not in Decide.
+//
+// Still not covered here: a fully healthy pool that is uniformly
+// slow. Every gate below passes, so the threshold fires on every
+// request and traffic doubles. Only a global hedge budget (cap
+// hedges at a few percent of requests) stops that one.
+func (h *Handler) DecideFallback(req *http.Request, excludeID string) (registry.Backend, error) {
+	all := h.reg.All()
+
+	lowest := math.Inf(1)
+	var best registry.Backend
+	healthy := 0
+
+	for _, b := range all {
+		if !h.hc.Healthy(b.ID) {
+			continue
+		}
+		healthy++ // counted before the skip: the primary is healthy, just not a candidate
+		if b.ID == excludeID {
+			continue
+		}
+		if score := h.info.Score(b.ID, req.URL.Path); score < lowest {
+			lowest, best = score, b
+		}
+	}
+
+	// Half or fewer healthy, without floats.
+	if healthy*2 <= len(all) {
+		return registry.Backend{}, errors.New("pool too degraded to hedge")
+	}
+
+	// Loop never assigned, so lowest is untouched: either nothing was
+	// eligible, or every candidate scored +Inf (tried, never once
+	// succeeded).
+	if math.IsInf(lowest, 1) {
+		return registry.Backend{}, errors.New("no eligible hedge backend")
+	}
 
 	return best, nil
 }

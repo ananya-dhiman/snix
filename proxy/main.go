@@ -24,6 +24,8 @@ const banner = "\033[92m" +
 
 func main() {
 	addr := flag.String("listen", ":8090", "proxy listen address")
+	hedge := flag.Bool("hedge", true, "race a second backend when the primary passes its latency threshold")
+	hedgeThreshold := flag.Float64("hedge-threshold", 0, "hedge after this many times a route's expected latency (0 = built-in default)")
 	flag.Parse()
 
 	reg := registry.New()
@@ -37,6 +39,8 @@ func main() {
 	hc := healthcheck.New(reg)
 	h := handler.New(reg, info, hc)
 	l := listener.New(*addr, h, info, hc)
+	l.Hedge = *hedge
+	l.HedgeThreshold = *hedgeThreshold
 
 	fmt.Print(banner)
 	log.Fatal(l.Serve())

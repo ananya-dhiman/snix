@@ -67,3 +67,32 @@ Same scenario both runs: 20 concurrent clients, 15s, one backend degraded.
 | p95 | 110ms | 15ms |
 | p99 | 182ms | 78ms |
 | max | 1.32s | 105ms |
+
+## Benchmark — hedged requests
+
+Different scenario, because `Score` already solves the degraded-backend case: here **both**
+backends are healthy and fast (10ms +/- 3ms) but each has a 5% chance of a 400ms spike. A spike
+is not a property of a backend, so no amount of ranking can route around it — the backend you
+would pick anyway is the one that stalls. 20 concurrent clients, 15s, threshold 4x the route's
+expected latency.
+
+| | Hedging off | Hedging on |
+|---|---|---|
+| requests | 9,453 | 20,278 |
+| throughput | 630.2 req/s | 1,351.9 req/s |
+| p50 | 11ms | 11ms |
+| p95 | 408ms | 19ms |
+| p99 | 413ms | 63ms |
+| max | 417ms | 414ms |
+
+**Cost:** 910 hedges across 18,869 requests — 4.8% extra backend load for a 21x better p95. The
+hedge won 862 of 910 races; the primary came back first 48 times, which is the threshold sitting
+close to right rather than far too low.
+
+**Why `max` barely moves:** `Stale()` blocks hedging until a (backend, route) cell has 5 fresh
+samples, so the first ~30 requests of a run cannot be hedged. A spike landing in that window pays
+full price. Deliberate — a backend with no fresh data needs a real sample, or its score never
+updates — but it is what sets `max`.
+
+**Same limitation as the baseline:** `loadgen` is closed-loop, so part of the throughput gain is
+workers freed from stalls rather than backends going faster.

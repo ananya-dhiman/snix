@@ -82,12 +82,66 @@ func (b *BackendInfo) Record(backendID, route string, latency time.Duration) {
 
 	ms := float64(latency.Milliseconds())
 	if ms > stat.ewma {
-		stat.ewma = ms 
+		stat.ewma = ms
 	} else {
 		stat.ewma = stat.ewma*0.9 + ms*0.1 // decay slowly
 	}
 	stat.samples++
 	stat.lastUpdated = time.Now()
+}
+
+// Stale reports whether (backendID, route) has no trustworthy latency
+// data yet — same condition Score falls back from (missing, under 5
+// samples, or the cell's last update is older than 30s). Used to
+// decide whether a hedge should be skipped in favor of letting the
+// real request through: a backend stuck at the top of the ranking
+// while quietly degrading must still get a real sample occasionally,
+// or every hedge keeps losing against it forever and its score never
+// updates.
+func (b *BackendInfo) Stale(backendID, route string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	perBackend, ok := b.routeLatency[backendID]
+	if !ok {
+		return true
+	}
+	stat, ok := perBackend[route]
+	if !ok {
+		return true
+	}
+	return stat.samples < 5 || time.Since(stat.lastUpdated) > 30*time.Second
+}
+
+// ExpectedLatency returns the same latency figure Score uses before
+// applying the outstanding-count multiplier: the route's fresh EWMA,
+// or backendID's cold-start average if that cell is stale. This is
+// the "how long should this normally take" baseline a hedge threshold
+// gets measured against.
+func (b *BackendInfo) ExpectedLatency(backendID, route string) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	latency := b.backendAverage(backendID)
+	if perBackend, ok := b.routeLatency[backendID]; ok {
+		if stat, ok := perBackend[route]; ok {
+			if stat.samples >= 5 && time.Since(stat.lastUpdated) <= 30*time.Second {
+				latency = stat.ewma
+			}
+		}
+	}
+	return time.Duration(latency) * time.Millisecond
+}
+
+// Abandon marks a hedge race's loser finished: decrement outstanding,
+// same as Fail, but deliberately kept separate from it. The caller
+// must never route an abandoned attempt through healthcheck.Observe —
+// losing a race isn't a backend failure, so it must not count toward
+// probation the way a real error does.
+func (b *BackendInfo) Abandon(backendID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.outstanding[backendID]--
 }
 
 // Score returns the ranking number for backendID on this route —
@@ -110,7 +164,7 @@ func (b *BackendInfo) Score(backendID, route string) float64 {
 	if perBackend, ok := b.routeLatency[backendID]; ok {
 		if stat, ok := perBackend[route]; ok {
 			if stat.samples >= 5 && time.Since(stat.lastUpdated) <= 30*time.Second {
-				latency = stat.ewma 
+				latency = stat.ewma
 			}
 		}
 	}
@@ -125,6 +179,7 @@ func (b *BackendInfo) Score(backendID, route string) float64 {
 //     chance and failed every time — must not look like the fastest
 //     backend in the fleet just because Fail() never recorded a
 //     latency for it)
+//
 // Caller must hold b.mu; this does not lock (Mutex isn't reentrant).
 func (b *BackendInfo) backendAverage(backendID string) float64 {
 	perBackend, ok := b.routeLatency[backendID]
@@ -136,7 +191,21 @@ func (b *BackendInfo) backendAverage(backendID string) float64 {
 		return sum / float64(len(perBackend))
 	}
 	if b.attempts[backendID] == 0 {
+		return 0 // never attempted: new backend, give it a chance
+	}
+	// Attempted, but nothing has come back yet — every attempt so far
+	// is still in flight. That is missing information, not a verdict,
+	// so treat it like a new backend.
+	//
+	// Without this, a cold start under concurrency breaks: 20 clients
+	// arrive at once, every backend has attempts > 0 and no completed
+	// sample, so every Score is +Inf and Decide has nothing to pick.
+	// A single warm-up request hides it, which is exactly why it took
+	// a benchmark without one to show up.
+	if b.attempts[backendID]-b.outstanding[backendID] == 0 {
 		return 0
 	}
+	// Completed attempts exist and not one produced a latency sample:
+	// this backend fails everything it is given.
 	return math.Inf(1)
 }
