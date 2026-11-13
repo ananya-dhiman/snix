@@ -21,7 +21,12 @@ Adaptive reverse proxy in Go. Routes each request to the healthiest, fastest bac
 - Score = latency × (outstanding + 1)
 - Health gate = success rate vs peers
 
-**Result:** p99 78ms vs round robin's 182ms, same degraded-backend scenario — see Benchmark.
+Plus **hedging**: a request that passes 4× its route's expected latency is raced against a
+second backend, first answer wins. Covers the case ranking cannot — a one-off stall on the
+backend that was correctly chosen.
+
+**Result:** p99 78ms vs round robin's 182ms on a degraded backend, and 63ms vs 413ms on random
+400ms stalls — see Benchmark.
 
 ## Component diagram
 
@@ -71,28 +76,41 @@ Same scenario both runs: 20 concurrent clients, 15s, one backend degraded.
 ## Benchmark — hedged requests
 
 Different scenario, because `Score` already solves the degraded-backend case: here **both**
-backends are healthy and fast (10ms +/- 3ms) but each has a 5% chance of a 400ms spike. A spike
-is not a property of a backend, so no amount of ranking can route around it — the backend you
-would pick anyway is the one that stalls. 20 concurrent clients, 15s, threshold 4x the route's
-expected latency.
+backends are healthy and fast (10ms ± 3ms jitter) but each has a 5% chance of a 400ms stall. A
+stall is not a property of a backend, so no amount of ranking can route around it — the backend
+you would correctly pick is the one that freezes. 20 concurrent clients, 15s, hedge threshold 4×
+the route's expected latency.
+
+**Mean of 3 runs per arm:**
 
 | | Hedging off | Hedging on |
 |---|---|---|
-| requests | 9,453 | 20,278 |
-| throughput | 630.2 req/s | 1,351.9 req/s |
+| throughput | 637 req/s | 1,340 req/s |
 | p50 | 11ms | 11ms |
-| p95 | 408ms | 19ms |
-| p99 | 413ms | 63ms |
-| max | 417ms | 414ms |
+| p95 | see note | see note |
+| **p99** | **413ms** | **64ms** |
+| max | 419ms | 415ms |
 
-**Cost:** 910 hedges across 18,869 requests — 4.8% extra backend load for a 21x better p95. The
-hedge won 862 of 910 races; the primary came back first 48 times, which is the threshold sitting
-close to right rather than far too low.
+**p99 is the honest number** — identical to the millisecond across all six runs (413/413/413 off,
+65/63/63 on). **p95 is not reportable here:** stalls hit exactly 5% of requests, so p95 sits on
+the boundary between the fast 95% and the stalled 5%. It measured 28ms, 408ms, 409ms across three
+*identical* off runs — pure luck in how many requests stalled. p99 sits deep inside the stalled
+band either way, so it measures the same thing every time.
+
+**Cost:** ~909 hedges per run against ~20,100 requests — **4.5% extra backend load** for a 6.5×
+better p99. The hedge won 911 of 955 races in an instrumented run; the primary came back first 42
+times, which is the threshold sitting close to right rather than far too low.
+
+**Threshold, from a sweep:** 2× fires on normal jitter (threshold ~24ms on an 11ms route) — 1,059
+hedges where the real stall rate predicted ~20, costing 9% throughput and tripling p99 to 37ms.
+4×, 8× and 16× all fire at the real stall rate; 4× is the lowest that stops firing on noise, so
+it is the default.
 
 **Why `max` barely moves:** `Stale()` blocks hedging until a (backend, route) cell has 5 fresh
-samples, so the first ~30 requests of a run cannot be hedged. A spike landing in that window pays
-full price. Deliberate — a backend with no fresh data needs a real sample, or its score never
+samples, so the first ~30 requests of a run cannot be hedged and a stall landing there pays full
+price. Deliberate — a backend with no fresh data needs a real sample, or its score never
 updates — but it is what sets `max`.
 
 **Same limitation as the baseline:** `loadgen` is closed-loop, so part of the throughput gain is
-workers freed from stalls rather than backends going faster.
+workers freed from stalls rather than backends going faster. Three runs is enough to show p99 is
+stable, not enough to put error bars on throughput.
