@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"snix/proxy/backendinfo"
+	"snix/proxy/budget"
 	"snix/proxy/handler"
 	"snix/proxy/healthcheck"
 	"snix/proxy/registry"
@@ -38,6 +39,10 @@ type Listener struct {
 	// benchmark run. Zero means use the default.
 	HedgeThreshold float64
 
+	// Budget caps hedges as a share of traffic. Set by New; replace it
+	// from main.go to benchmark a different ceiling.
+	Budget *budget.Budget
+
 	// Benchmark instrumentation only — counted, logged every 5s by
 	// Serve, never read by any routing decision. Rip out once the
 	// hedge threshold is tuned.
@@ -47,15 +52,17 @@ type Listener struct {
 	mNoFallback atomic.Int64
 	mWonPrimary atomic.Int64
 	mWonHedge   atomic.Int64
+	mNoBudget   atomic.Int64
 }
 
 // logMetrics prints the hedge counters every 5s for the duration of a
 // benchmark run. Instrumentation, not part of the proxy proper.
 func (l *Listener) logMetrics() {
 	for range time.Tick(5 * time.Second) {
-		log.Printf("hedge: reqs=%d skip-stale=%d fired=%d no-fallback=%d won-primary=%d won-hedge=%d",
+		log.Printf("hedge: reqs=%d skip-stale=%d fired=%d no-budget=%d no-fallback=%d won-primary=%d won-hedge=%d tokens=%.1f",
 			l.mRequests.Load(), l.mSkipStale.Load(), l.mFired.Load(),
-			l.mNoFallback.Load(), l.mWonPrimary.Load(), l.mWonHedge.Load())
+			l.mNoBudget.Load(), l.mNoFallback.Load(), l.mWonPrimary.Load(),
+			l.mWonHedge.Load(), l.Budget.Tokens())
 	}
 }
 
@@ -153,6 +160,10 @@ func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *hea
 			}).DialContext,
 		},
 		requestTimeout: 5 * time.Second,
+		// 5% of traffic, bursting to 10 back-to-back. The ratio is
+		// the Tail-at-Scale figure; the burst exists so a brief spell
+		// of stalls is covered without banking hedges indefinitely.
+		Budget: budget.New(0.05, 10),
 	}
 }
 
@@ -181,6 +192,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// mean its score never updates, so it stays at the top of the
 	// ranking while quietly degrading.
 	l.mRequests.Add(1)
+	l.Budget.Credit() // every request earns a fraction of a hedge
 	if !l.Hedge || r.Method != http.MethodGet || l.info.Stale(backend.ID, r.URL.Path) {
 		l.mSkipStale.Add(1)
 		res := l.attempt(ctx, backend, r)
@@ -214,6 +226,16 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		l.settle(w, backend, r.URL.Path, res)
 		return
 	case <-timer.C:
+	}
+
+	// Over budget: hedges are already taking more than their share of
+	// traffic. Checked before DecideFallback so a storm costs nothing
+	// but a counter, and before mFired, which counts hedges actually
+	// sent.
+	if !l.Budget.Allow() {
+		l.mNoBudget.Add(1)
+		l.settle(w, backend, r.URL.Path, <-primaryCh)
+		return
 	}
 
 	l.mFired.Add(1)
