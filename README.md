@@ -85,21 +85,28 @@ the route's expected latency.
 
 | | Hedging off | Hedging on |
 |---|---|---|
-| throughput | 637 req/s | 1,340 req/s |
+| throughput | 645 req/s | 1,257 req/s |
 | p50 | 11ms | 11ms |
 | p95 | see note | see note |
-| **p99** | **413ms** | **64ms** |
-| max | 419ms | 415ms |
+| **p99** | **413ms** | **78ms** |
+| max | 415ms | 416ms |
 
 **p99 is the honest number** — identical to the millisecond across all six runs (413/413/413 off,
-65/63/63 on). **p95 is not reportable here:** stalls hit exactly 5% of requests, so p95 sits on
+65/71/97 on). **p95 is not reportable here:** stalls hit exactly 5% of requests, so p95 sits on
 the boundary between the fast 95% and the stalled 5%. It measured 28ms, 408ms, 409ms across three
 *identical* off runs — pure luck in how many requests stalled. p99 sits deep inside the stalled
 band either way, so it measures the same thing every time.
 
-**Cost:** ~909 hedges per run against ~20,100 requests — **4.5% extra backend load** for a 6.5×
-better p99. The hedge won 911 of 955 races in an instrumented run; the primary came back first 42
-times, which is the threshold sitting close to right rather than far too low.
+**Cost:** ~806 hedges per run against ~17,500 requests — **4.6% extra backend load** for a 5×
+better p99. The hedge won ~95% of races; the primary came back first ~40 times a run, which is
+the threshold sitting close to right rather than far too low.
+
+**A failed attempt never wins the race.** The first *result* is not the winner — the first
+*success* is. A backend refusing a connection answers in microseconds, faster than any healthy
+backend ever will, so taking the first result let a dead backend's error beat a healthy backend's
+real response. Hedging is a latency optimisation; it must never make an outcome worse than one
+attempt would have been. A failed first answer is recorded (it really did fail) and set aside,
+and the race keeps waiting on the other attempt.
 
 **Threshold, from a sweep:** 2× fires on normal jitter (threshold ~24ms on an 11ms route) — 1,059
 hedges where the real stall rate predicted ~20, costing 9% throughput and tripling p99 to 37ms.
@@ -110,6 +117,13 @@ it is the default.
 samples, so the first ~30 requests of a run cannot be hedged and a stall landing there pays full
 price. Deliberate — a backend with no fresh data needs a real sample, or its score never
 updates — but it is what sets `max`.
+
+**Hedge targets are judged by `Stable()`, not `Healthy()`.** `Healthy()` means "eligible for
+traffic" — it is true during probation, because the trial needs traffic to measure a success
+rate, and true for a dead backend whose cooldown elapsed, because that one request *is* the
+half-open probe. Neither is an invitation to hedge: optional work should not go to a backend
+under suspicion, and a hedge that loses is only `Abandon`ed, so it would consume the half-open
+probe without ever producing a verdict — leaving the dead backend a permanent hedge target.
 
 **Same limitation as the baseline:** `loadgen` is closed-loop, so part of the throughput gain is
 workers freed from stalls rather than backends going faster. Three runs is enough to show p99 is

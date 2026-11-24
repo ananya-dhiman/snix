@@ -63,12 +63,12 @@ const cooldown = 10 * time.Second
 type backendState struct {
 	state healthState
 
-	continuousErrors int 
+	continuousErrors int
 
-	probationSeen int 
-	probationGood int 
+	probationSeen int
+	probationGood int
 
-	lastTransition time.Time 
+	lastTransition time.Time
 }
 
 type Check struct {
@@ -149,6 +149,33 @@ func (c *Check) Observe(backendID string, latency time.Duration, err error) {
 		// err != nil: stays dead, cooldown restarts either way.
 		s.lastTransition = time.Now()
 	}
+}
+
+// Stable reports whether a backend is in good shape right now — not
+// in probation, not dead, not a half-open probe.
+//
+// This is a stricter question than Healthy(), and the difference
+// matters. Healthy() means "eligible for traffic": it is true during
+// probation (the trial needs traffic to measure a success rate) and
+// true for a dead backend whose cooldown has elapsed (that one
+// request IS the half-open test). Both are answers to "the request
+// has to go somewhere, may it go here."
+//
+// Optional work needs the other question. A hedge is not obliged to
+// go anywhere, and it is not the half-open probe — that probe
+// belongs to Decide, where a real request is being placed. Sending a
+// hedge to a backend under suspicion wastes the hedge and, worse,
+// steals the probe without ever reporting a verdict, since a race
+// loser is only Abandon()ed and never Observe()d.
+func (c *Check) Stable(backendID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s, ok := c.backends[backendID]
+	if !ok {
+		return true // never observed yet, no reason to suspect it
+	}
+	return s.state == stateHealthy
 }
 
 // Healthy reports whether a backend should currently receive traffic.

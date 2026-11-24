@@ -60,8 +60,9 @@ func (h *Handler) Decide(req *http.Request) (registry.Backend, error) {
 // route, excluding excludeID (the backend already chosen as primary)
 // — the second attempt a hedge races against.
 //
-// Same ranking as Decide, with one extra gate: if half the pool or
-// more is dead or in probation, it refuses to pick anything. A hedge
+// Same ranking as Decide, but judged by hc.Stable rather than
+// hc.Healthy, and with one extra gate: if half the pool or more is
+// dead or in probation, it refuses to pick anything. A hedge
 // into a failing pool adds load to backends that are already losing,
 // and the spare capacity that makes hedging pay off isn't there.
 //
@@ -82,10 +83,13 @@ func (h *Handler) DecideFallback(req *http.Request, excludeID string) (registry.
 	healthy := 0
 
 	for _, b := range all {
-		if !h.hc.Healthy(b.ID) {
+		// Stable, not Healthy: a probation or half-open backend is
+		// eligible for a real request but must not be hedged onto,
+		// and must not count toward the pool being in good shape.
+		if !h.hc.Stable(b.ID) {
 			continue
 		}
-		healthy++ // counted before the skip: the primary is healthy, just not a candidate
+		healthy++ // counted before the skip: the primary is stable, just not a candidate
 		if b.ID == excludeID {
 			continue
 		}

@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+// coldProbeInterval is how long a backend with no successful sample
+// stays scored at +Inf before one request is let through to re-test
+// it. Matches healthcheck's dead-backend cooldown — same idea, one
+// layer down.
+const coldProbeInterval = 10 * time.Second
+
 type routeStat struct {
 	ewma        float64 // ms, peak EWMA
 	samples     int
@@ -22,7 +28,8 @@ type BackendInfo struct {
 
 	outstanding  map[string]int
 	routeLatency map[string]map[string]*routeStat
-	attempts     map[string]int // ever tried at all, regardless of outcome
+	attempts     map[string]int       // ever tried at all, regardless of outcome
+	lastAttempt  map[string]time.Time // when it was last given a request, successful or not
 }
 
 func New() *BackendInfo {
@@ -30,6 +37,7 @@ func New() *BackendInfo {
 		outstanding:  make(map[string]int),
 		routeLatency: make(map[string]map[string]*routeStat),
 		attempts:     make(map[string]int),
+		lastAttempt:  make(map[string]time.Time),
 	}
 }
 
@@ -40,6 +48,7 @@ func (b *BackendInfo) Start(backendID string) {
 	defer b.mu.Unlock()
 	b.outstanding[backendID]++
 	b.attempts[backendID]++
+	b.lastAttempt[backendID] = time.Now()
 }
 
 // Fail marks the request finished without touching the latency
@@ -80,7 +89,14 @@ func (b *BackendInfo) Record(backendID, route string, latency time.Duration) {
 		perBackend[route] = stat
 	}
 
-	ms := float64(latency.Milliseconds())
+	// Microseconds, not Milliseconds: the latter returns an int64 and
+	// truncates. Below 1ms every sample would round to 0, the EWMA
+	// would settle at 0, and Score = 0 * (outstanding + 1) = 0 would
+	// annihilate the in-flight term for every backend at once —
+	// leaving Decide's strict < to pick whichever backend reg.All()
+	// happened to list first. Above 1ms it was a silent downward bias
+	// of up to a millisecond.
+	ms := float64(latency.Microseconds()) / 1000
 	if ms > stat.ewma {
 		stat.ewma = ms
 	} else {
@@ -130,7 +146,9 @@ func (b *BackendInfo) ExpectedLatency(backendID, route string) time.Duration {
 			}
 		}
 	}
-	return time.Duration(latency) * time.Millisecond
+	// Scale before converting: time.Duration(float) truncates, so
+	// time.Duration(11.7) * time.Millisecond would give 11ms.
+	return time.Duration(latency * float64(time.Millisecond))
 }
 
 // Abandon marks a hedge race's loser finished: decrement outstanding,
@@ -207,5 +225,28 @@ func (b *BackendInfo) backendAverage(backendID string) float64 {
 	}
 	// Completed attempts exist and not one produced a latency sample:
 	// this backend fails everything it is given.
+	//
+	// But +Inf cannot be permanent, or it starves. The only thing that
+	// creates a latency sample is Record, Record only runs on a real
+	// request, and a request only arrives if the score is not +Inf —
+	// so one failed first attempt would sideline a backend forever,
+	// with nothing to decay and no path back. That hits a backend
+	// that was merely slow to boot, and it hits a brand-new backend
+	// whose first request happened to lose a hedge race (a race loser
+	// is Abandon()ed, which records no sample either).
+	//
+	// Nor can healthcheck rescue it: probation needs three
+	// *consecutive* errors, and even at half-open, Healthy() saying
+	// yes does not help while Decide ranks by Score and +Inf loses to
+	// any finite number.
+	//
+	// So the penalty expires. After coldProbeInterval with no attempt
+	// at all, it reads as "no information" again and one request gets
+	// through. That request either succeeds, producing a real sample,
+	// or fails, and the penalty applies for another interval.
+	// Self-limiting, because Start() stamps lastAttempt.
+	if time.Since(b.lastAttempt[backendID]) > coldProbeInterval {
+		return 0
+	}
 	return math.Inf(1)
 }
