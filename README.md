@@ -73,6 +73,48 @@ Same scenario both runs: 20 concurrent clients, 15s, one backend degraded.
 | p99 | 182ms | 78ms |
 | max | 1.32s | 105ms |
 
+## Benchmark — per-route scoring vs one number per backend
+
+The scenario that isolates what route keying buys. Both backends are **identical on `/cheap`**
+(5ms) and differ **only on `/expensive`** — 50ms on backend-1, 200ms on backend-2. Traffic is 80%
+cheap, 20% expensive. Each backend serves at most 16 requests concurrently (`-workers 16`), so
+misrouting costs queueing time instead of being free. 60 concurrent clients, 15s, hedging off.
+
+**Mean of 3 runs per arm:**
+
+| | One EWMA per backend | Per (backend, route) |
+|---|---|---|
+| throughput | 1,439 req/s | **1,740 req/s** |
+| `/cheap` p50 | 24ms | **11ms** |
+| `/cheap` p99 | 113ms | **49ms** |
+| `/expensive` p50 | **74ms** | 106ms |
+| `/expensive` p99 | 307ms | **210ms** |
+| traffic split (b1/b2) | 76% / 24% | 24% / 76% |
+
+**What the single number cannot say.** Backend-2 is not slow. It is *exactly as fast as
+backend-1 on 80% of the traffic* and four times slower on the rest. Collapsed into one EWMA,
+that reads as "backend-2 is slower", and the only move available is to send it less of
+everything. Per-route keying can express the real shape — equal on `/cheap`, much worse on
+`/expensive` — and route accordingly.
+
+**Where the 21% throughput comes from.** Both arms end up using nearly all of both backends'
+worker time; the difference is *which* backend does the expensive work. Per-route puts 87% of
+`/expensive` on backend-1 at 50ms each and fills backend-2 with cheap work it is equally good at.
+The single-number arm spills expensive requests onto backend-2 indiscriminately once the
+in-flight term pushes back, and each one burns 200ms of capacity that backend-1 would have spent
+in 50ms.
+
+**The honest trade-off:** `/expensive` p50 is *worse* under per-route scoring (106ms vs 74ms),
+because per-route deliberately concentrates expensive work on the backend that handles it best,
+and it queues there. Its p99 is still better (210ms vs 307ms), `/cheap` improves on every
+percentile, and total throughput is 21% higher. Concentrating a route on its best backend is the
+intended behaviour, not a side effect.
+
+**Why `-workers 16` matters to the result.** Without a concurrency bound each request gets its own
+goroutine and a plain `Sleep`, so latency is independent of load and no amount of misrouting can
+make a backend slower — the harm becomes invisible. The bound is what makes bad routing cost
+something measurable, and it is the first step toward backends realistic enough to trust.
+
 ## Benchmark — hedged requests
 
 Different scenario, because `Score` already solves the degraded-backend case: here **both**

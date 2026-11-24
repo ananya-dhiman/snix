@@ -28,6 +28,7 @@ func main() {
 	hedge := flag.Bool("hedge", true, "race a second backend when the primary passes its latency threshold")
 	hedgeThreshold := flag.Float64("hedge-threshold", 0, "hedge after this many times a route's expected latency (0 = built-in default)")
 	hedgeBudget := flag.Float64("hedge-budget", 0.05, "ceiling on hedges as a share of requests")
+	perRoute := flag.Bool("per-route", true, "score latency per (backend, route); false scores one number per backend")
 	flag.Parse()
 
 	reg := registry.New()
@@ -38,6 +39,7 @@ func main() {
 	reg.Add("backend-2", "localhost:9002")
 
 	info := backendinfo.New()
+	info.PerRoute = *perRoute
 	hc := healthcheck.New(reg)
 	h := handler.New(reg, info, hc)
 	l := listener.New(*addr, h, info, hc)

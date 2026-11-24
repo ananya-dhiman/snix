@@ -28,8 +28,17 @@ type BackendInfo struct {
 
 	outstanding  map[string]int
 	routeLatency map[string]map[string]*routeStat
-	attempts     map[string]int       // ever tried at all, regardless of outcome
-	lastAttempt  map[string]time.Time // when it was last given a request, successful or not
+	attempts     map[string]int // ever tried at all, regardless of outcome
+
+	// PerRoute selects what a latency cell is keyed by. True (the
+	// default) keeps one EWMA per (backend, route); false collapses
+	// every route into one EWMA per backend, which is the naive
+	// comparator the route-scoring benchmark measures against.
+	//
+	// Set once at startup from proxy/main.go's -per-route flag, before
+	// any request is served, and never written again.
+	PerRoute    bool
+	lastAttempt map[string]time.Time // when it was last given a request, successful or not
 }
 
 func New() *BackendInfo {
@@ -38,7 +47,20 @@ func New() *BackendInfo {
 		routeLatency: make(map[string]map[string]*routeStat),
 		attempts:     make(map[string]int),
 		lastAttempt:  make(map[string]time.Time),
+		PerRoute:     true,
 	}
+}
+
+// key is the latency-cache key for a route. With PerRoute off every
+// route collapses onto one cell per backend, so the recorded EWMA is a
+// single all-traffic number — a backend that happens to receive the
+// expensive routes then reads as slow even when it is identical
+// hardware, which is the false positive per-route keying removes.
+func (b *BackendInfo) key(route string) string {
+	if b.PerRoute {
+		return route
+	}
+	return ""
 }
 
 // Start marks one request as in flight for backendID. Call before
@@ -75,6 +97,7 @@ func (b *BackendInfo) Fail(backendID string) {
 func (b *BackendInfo) Record(backendID, route string, latency time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	route = b.key(route)
 	b.outstanding[backendID]--
 
 	perBackend, ok := b.routeLatency[backendID]
@@ -117,6 +140,7 @@ func (b *BackendInfo) Record(backendID, route string, latency time.Duration) {
 func (b *BackendInfo) Stale(backendID, route string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	route = b.key(route)
 
 	perBackend, ok := b.routeLatency[backendID]
 	if !ok {
@@ -137,6 +161,7 @@ func (b *BackendInfo) Stale(backendID, route string) bool {
 func (b *BackendInfo) ExpectedLatency(backendID, route string) time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	route = b.key(route)
 
 	latency := b.backendAverage(backendID)
 	if perBackend, ok := b.routeLatency[backendID]; ok {
@@ -176,6 +201,7 @@ func (b *BackendInfo) Abandon(backendID string) {
 func (b *BackendInfo) Score(backendID, route string) float64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	route = b.key(route)
 
 	latency := b.backendAverage(backendID) // cold default
 
