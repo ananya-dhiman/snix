@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +36,33 @@ var (
 	// requests past the limit queue, and queueing time shows up in the
 	// response the client sees.
 	workers = flag.Int("workers", 0, "max requests served concurrently; 0 = unlimited")
+
+	// What fraction of a request's time is real CPU work rather than
+	// sleeping. 0 = all sleep (the original behaviour), 1 = all CPU.
+	//
+	// This is not a detail — it decides whether a container CPU limit
+	// means anything at all. Sleeping parks the goroutine and consumes
+	// no CPU, so a quota is irrelevant to it: measured 28 Nov 2026,
+	// cutting a container from 1.0 to 0.1 cpus left median latency at
+	// 6ms against an unthrottled 5ms. Every "noisy neighbour" or
+	// "capacity cut" experiment run against a sleeping backend
+	// measures nothing, and would have cheerfully reported that an
+	// adaptive concurrency limit tracks capacity changes it had never
+	// once been shown.
+	//
+	// A fraction rather than a sleep/cpu switch, because the two
+	// extremes are both wrong for this harness. All-sleep makes CPU
+	// quotas invisible. All-CPU makes one core serve exactly one
+	// request at a time, so the correct concurrency limit collapses
+	// to ~1 and sits on the controller's floor — where a controller
+	// that works and a controller that has given up look identical.
+	//
+	// A real request does some computing and some waiting, and the
+	// mix is what makes capacity both high enough to measure and
+	// genuinely CPU-bound: the sleeping part keeps parallel capacity
+	// well above the floor, while the CPU part makes it scale with
+	// the container's share.
+	cpuFrac = flag.Float64("cpu-frac", 0, "fraction of each request's time spent on real CPU work rather than sleeping (0 = all sleep, so --cpus does nothing)")
 )
 
 // parseRouteCost reads "/cheap=5,/expensive=50" into a path -> ms map.
@@ -58,8 +86,65 @@ func parseRouteCost(spec string) map[string]float64 {
 	return out
 }
 
+// sink keeps the calibration loop from being optimised away. Package
+// level and written on every iteration, so the compiler cannot prove
+// the work is dead.
+var sink uint64
+
+// burnIters is how many loop iterations approximate one millisecond of
+// CPU at this machine's full speed, measured once at startup.
+//
+// Calibrated rather than hardcoded because the whole point is to
+// consume a real fraction of a real core, and that constant differs
+// per machine, per container and per CPU governor. A hardcoded number
+// would silently mean something different everywhere it ran.
+var burnIters uint64
+
+func calibrate() {
+	const sampleFor = 50 * time.Millisecond
+	var n uint64
+	start := time.Now()
+	for time.Since(start) < sampleFor {
+		// Batched so the clock read is not the thing being measured.
+		for i := 0; i < 1000; i++ {
+			sink = sink*6364136223846793005 + 1442695040888963407
+		}
+		n += 1000
+	}
+	elapsed := time.Since(start)
+	burnIters = uint64(float64(n) / float64(elapsed.Milliseconds()))
+	if burnIters == 0 {
+		burnIters = 1000
+	}
+}
+
+// burn spends roughly ms milliseconds of CPU doing real work.
+//
+// Deliberately a fixed amount of work rather than a loop until a
+// wall-clock deadline. A deadline-driven loop would finish on time no
+// matter how little CPU it was given — it would just do less work —
+// so throttling would not change the latency and the experiment would
+// show nothing. Fixed work is what makes a CPU quota visible as
+// latency.
+func burn(ms float64) {
+	iters := uint64(ms * float64(burnIters))
+	var acc uint64 = sink
+	for i := uint64(0); i < iters; i++ {
+		acc = acc*6364136223846793005 + 1442695040888963407
+	}
+	sink = acc
+}
+
 func main() {
 	flag.Parse()
+	if *cpuFrac < 0 || *cpuFrac > 1 {
+		log.Fatalf("-cpu-frac must be between 0 and 1, got %v", *cpuFrac)
+	}
+	if *cpuFrac > 0 {
+		calibrate()
+		log.Printf("%s calibrated: %d iterations ~= 1ms of CPU (cpu-frac %.2f)",
+			*name, burnIters, *cpuFrac)
+	}
 	start := time.Now()
 	body := strings.Repeat("x", *bodyBytes)
 	costs := parseRouteCost(*routeCost)
@@ -72,7 +157,28 @@ func main() {
 		slots = make(chan struct{}, *workers)
 	}
 
+	// Ground truth on concurrency, independent of whatever the proxy
+	// believes. A proxy-side in-flight count is a claim; this is the
+	// measurement that checks it.
+	var inflight, peak, served atomic.Int64
+	go func() {
+		for range time.Tick(5 * time.Second) {
+			log.Printf("%s CONCURRENCY now=%d peak=%d served=%d",
+				*name, inflight.Load(), peak.Swap(0), served.Swap(0))
+		}
+	}()
+
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		n := inflight.Add(1)
+		served.Add(1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		defer inflight.Add(-1)
+
 		if slots != nil {
 			slots <- struct{}{}
 			defer func() { <-slots }()
@@ -92,7 +198,15 @@ func main() {
 		if delay < 0 {
 			delay = 0
 		}
-		time.Sleep(time.Duration(delay * float64(time.Millisecond)))
+		// Split the request's time between real work and waiting. The
+		// CPU half is what a container quota throttles; the sleeping
+		// half is what lets many requests be in flight at once.
+		if cpuMs := delay * *cpuFrac; cpuMs > 0 {
+			burn(cpuMs)
+		}
+		if sleepMs := delay * (1 - *cpuFrac); sleepMs > 0 {
+			time.Sleep(time.Duration(sleepMs * float64(time.Millisecond)))
+		}
 
 		status := http.StatusOK
 		if rand.Float64() < *errorRate {

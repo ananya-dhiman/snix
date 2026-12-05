@@ -20,13 +20,20 @@ Adaptive reverse proxy in Go. Routes each request to the healthiest, fastest bac
 - Outstanding requests per backend (in-flight count)
 - Score = latency × (outstanding + 1)
 - Health gate = success rate vs peers
+- Per-backend concurrency cap, inferred from latency (no backend cooperation needed)
 
 Plus **hedging**: a request that passes 4× its route's expected latency is raced against a
 second backend, first answer wins. Covers the case ranking cannot — a one-off stall on the
 backend that was correctly chosen.
 
-**Result:** p99 78ms vs round robin's 182ms on a degraded backend, and 63ms vs 413ms on random
-400ms stalls — see Benchmark.
+Plus **backpressure**: each backend has a concurrency cap the proxy works out for itself from
+latency inflation, overflow waits briefly in one shared queue, and what still does not fit gets
+an honest 503. Without it the proxy accepts unbounded work and latency runs away while
+throughput stays flat.
+
+**Result:** p99 78ms vs round robin's 182ms on a degraded backend · 63ms vs 413ms on random
+400ms stalls · p99 254ms vs 4.65s unlimited under overload, with the adaptive cap matching a
+hand-tuned limit it was never told — see Benchmark.
 
 ## Component diagram
 
@@ -114,6 +121,135 @@ intended behaviour, not a side effect.
 goroutine and a plain `Sleep`, so latency is independent of load and no amount of misrouting can
 make a backend slower — the harm becomes invisible. The bound is what makes bad routing cost
 something measurable, and it is the first step toward backends realistic enough to trust.
+
+## Benchmark — backpressure and the adaptive concurrency limit
+
+Every benchmark above is **closed loop**: N workers, each sending again only once the last
+request answered. Offered load is therefore a *result* of the proxy's speed, not an input to it
+— so a closed-loop test can never overload anything, and cannot measure capacity at all. This
+section uses the **open-loop** driver instead: arrivals on a clock at a fixed rate, Poisson
+gaps, latency timed from each request's *scheduled* arrival rather than its actual send (if the
+generator falls behind, that delay belongs in the measurement — otherwise the percentiles look
+best exactly when the system is worst).
+
+The scenario is a **heterogeneous pool**, because that is the case no single hand-set number can
+serve: `backend-1` has 16 workers, `backend-2` has 4. 2,000 req/s offered against a pool whose
+real capacity is near 1,400, 80/20 `/cheap`+`/expensive` mix, measured after the overload has
+been sustained for 30s.
+
+| config | goodput | p50 | p99 | b1 limit | b2 limit |
+|---|---|---|---|---|---|
+| `-limit off` | **163/s** | 2.5s | **4.94s** | — | — |
+| `-limit fixed -maxconn 16` | 1,348/s | 106ms | 265ms | 16 | 16 |
+| `-limit fixed -maxconn 4` | 539/s | 108ms | 252ms | 4 | 4 |
+| `-limit adaptive` | **1,375/s** | 105ms | 252ms | **17** | **4** |
+
+**`off` is the failure the feature exists to fix, and it gets worse the longer it runs.** The
+proxy accepts unbounded work and parks it where it cannot see it, time it out, or tell a client
+the truth — the backends report peak concurrency in the thousands against 20 workers between
+them. After 30s of overload, 92% of requests have exceeded the client's own 5s timeout and
+goodput has collapsed to 163/s: a proxy doing the most work it has ever done and delivering
+almost nothing. Throughput stays pinned at the offered rate the whole time, which is exactly why
+throughput is the wrong thing to watch.
+
+**Both fixed limits are wrong, in opposite directions.** 16 oversubscribes the 4-worker backend
+by 4x; 4 starves the 16-worker one and costs 61% of goodput. One number cannot describe two
+backends.
+
+**The adaptive limit finds both** — 17 and 4 — and slightly beats the best hand-tuned value while
+doing it. It infers each backend's capacity from latency alone: queueing inflates response time,
+and work cannot get *faster*, so any time above a backend's own best is time spent waiting.
+Compare the two and you know whether you have handed it more than it can hold, with no
+cooperation from the backend required.
+
+**It always starts at the floor and grows**, and the ramp is the operational cost: roughly 10-20s
+from cold before the limits settle, during which the proxy is stricter than it needs to be. That
+is deliberate. Seeding the limit near the expected answer was tried and is a trap — the first
+latency measurement defines "no queueing", so a seed above real capacity records an
+already-queueing backend as healthy and the limit never corrects. Measured: seeded at 48 on a
+pool with capacity ~16, the limit stalled at 25/23 and the two backends disagreed; starting from
+the floor it lands at 15-17 whichever seed is given. A bounded, self-correcting ramp beats
+permanent, silent over-admission. A benchmark that does not allow for the ramp measures the
+climb rather than the result.
+
+**`-limit-probe` is the latency-versus-throughput dial.** The growth term is
+`Probe x sqrt(limit)`, and without it a gradient of exactly 1.0 returns the same limit, so the
+limit could only ever ratchet down. Its size also fixes the equilibrium
+(`g = 1 - Probe/sqrt(limit)`), making it precisely how much queueing the controller will live
+with. Swept on this pool: 0.25 -> 992/s goodput (too tight, 29% of goodput given away), 0.5 ->
+1,398/s, 1.0 -> 1,386/s, 2.0 -> 1,366/s, 4.0 -> 1,384/s but p99 253ms -> 432ms **and both
+backends settling at 63 and 62** — a probe that generous swamps the capacity signal and stops
+distinguishing a 16-worker backend from a 4-worker one, which is the entire point. Goodput
+plateaus from 0.5 up, so 0.5 is the default: the tightest limits that cost nothing.
+
+**Goodput, not throughput.** Shedding keeps throughput pinned at the offered rate while goodput
+collapses, so the load generator reports both; a run judged on throughput alone would rate the
+`fixed 4` row as the equal of the others.
+
+**Where the backpressure applies:** a per-backend in-flight cap, one shared queue (waiters are
+anonymous and re-rank on wake, so a free slot anywhere is usable by whoever waited longest),
+and a queue deadline carved out of the request's existing timeout rather than added to it — the
+proxy never spends capacity finishing work whose client has already gone.
+
+## Benchmark — fault injection (Docker)
+
+Five identical backends in containers (`docker/`), proxy native on the host, faults injected at
+runtime. 900 req/s, 80/20 `/cheap`+`/expensive`. Containers are identical on purpose: a real pool
+is one deployment whose members diverge because of their *environment*, which is exactly what a
+proxy has to infer capacity from.
+
+| fault | what the client saw | what the proxy did |
+|---|---|---|
+| **one backend throttled** 1.0 → 0.15 cpu | goodput 907/s, **0% shed** | that backend's limit → floor, other four unchanged at 4–7 |
+| **hard kill** + restart | **2 × 502 in 40,524 (0.005%)**, p99 unmoved at 57ms | 23 retries, 23 saved; excluded, then back in ~22s |
+| **whole pool throttled** to 0.3 cpu | goodput 642/s, 28% shed, **p99 held at 251ms** | every limit → floor, hedging self-suppressed |
+| **black hole** (`docker pause`) | 29 × 502 in ~50,000 (0.06%), p99 unmoved at 60ms | contained to ~6 swallowed requests at a time |
+
+Three of those were predicted correctly. Two were not, and the misses were worth more.
+
+### The black hole is invisible to the controller
+
+`docker pause` freezes a backend with its socket open: nothing refused, nothing answered. I
+expected latency to explode, the gradient to collapse, and the limit to quarantine it. Instead the
+backend's entire controller state **froze byte for byte** — same sample count, same rtt, same
+gradient, across every 5s sample for the rest of the run.
+
+Every one of those numbers is written only on request *completion*. A black hole completes nothing,
+so it generates **no data at all** — and no data is not the same as bad data. The limit could not
+shrink, and the peak EWMA could not rise either, so the ranking still rated it the *fastest*
+backend in the pool while it answered nothing.
+
+What noticed instead was `(outstanding + 1)` in the score. In-flight climbed to 5–6, multiplying
+its score sixfold, and that is what moved traffic away. That term looks like a soft
+load-balancing nicety on top of the latency ranking; it is the only input that changes when a
+request *starts* rather than finishes, which makes it the only mechanism here that can see a
+backend that has stopped answering at all.
+
+The concurrency limit still earned its place, just differently than expected: it cannot *detect* a
+black hole, but it does *bound* it to L swallowed requests at a time instead of unbounded.
+Containment without detection.
+
+And the predicted weakness did land, 30 seconds late: hedging rescued nearly every black-holed
+request (619 fired, 619 won by the hedge, zero by the primary) until `Stale()` — which refuses to
+hedge a backend with no fresh latency data — began returning true. Then hedging switched off
+permanently, because the thing that would refresh that data is a completed request. The protection
+expires for the same reason it was needed.
+
+### Under correlated slowness the limit preempts the hedge budget
+
+The hedge budget exists specifically for the case where the whole pool is uniformly slow, so the
+latency threshold trips on everything and traffic doubles. Throttling all five backends at once,
+the budget was **never touched** — bucket still full, zero refusals. Only 24 hedges fired and 151
+were refused for having no eligible target: with every backend at its limit and therefore full,
+there was nowhere with spare capacity to hedge *into*.
+
+"No backend has a free slot" turns out to be a stronger and earlier signal than "I have hedged too
+much recently", so the concurrency limit does the budget's job and does it sooner. The budget stays
+as a second line of defence, for the pool that is slow but not yet at its limit.
+
+Retry stayed at zero throughout, which is the "never retry a 503" rule earning its keep: the proxy
+shed 11,397 requests and retried none of them. Retrying its own load-shed answers is a retry storm
+against a pool already at its ceiling.
 
 ## Benchmark — hedged requests
 

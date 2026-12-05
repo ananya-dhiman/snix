@@ -1,0 +1,85 @@
+# A pool of five identical backends.
+#
+# Identical on purpose. A real pool is one deployment whose members
+# diverge because of their *environment* — a noisy neighbour, a
+# throttled host, a frozen process — not because somebody configured
+# them differently. That is exactly the situation a proxy has to infer
+# capacity from, and it means any limit divergence Snix reports is
+# caused by the injected fault rather than by the harness having been
+# told the answer in advance.
+#
+# b5 is the designated fault target. Nothing about it differs here;
+# it is only the one the Makefile's fault targets act on, so that
+# b1-b4 stay as the healthy control group.
+
+x-backend: &backend
+  # Image only, no build: stanza. All five services share one image,
+  # and a build: stanza on each makes compose build it five times
+  # concurrently — the builds then race to apply the same tag, and on
+  # Docker 29 the losers fail with "AlreadyExists" *after* printing
+  # "Successfully built". The pool keeps running the previous image
+  # and nothing says so. `make build` builds it once instead.
+  image: snix-backend:dev
+  restart: "no"
+  # cpus is the knob the throttle experiments move at runtime via
+  # `docker update`. 1.0 means one full core: enough that none of
+  # these is CPU-bound at the rates the loadgen drives.
+  cpus: 1.0
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "-m", "2", "http://localhost:8080/cheap"]
+    interval: 5s
+    timeout: 3s
+    retries: 3
+    start_period: 2s
+
+# Every backend serves both routes, so per-route scoring stays
+# exercised: /cheap is 5ms, /expensive is 50ms, and -workers bounds
+# concurrency so misrouting actually costs queueing time.
+#
+# -cpu-frac=0.2 is load-bearing, not a detail. Each request spends a
+# fifth of its time on real CPU work and the rest sleeping.
+#
+# All-sleep (the flag's default) makes a container CPU limit invisible:
+# measured, a cut from 1.0 to 0.1 cpus left median latency at 6ms
+# against an unthrottled 5ms, so every throttle experiment below would
+# have measured nothing. All-CPU is the opposite trap: one core then
+# serves one request at a time, so the correct concurrency limit is
+# ~1, which is the controller's own floor — and a controller that
+# works looks exactly like one that has given up.
+#
+# A fifth keeps capacity high enough that the right limit is
+# comfortably above the floor, while still scaling with the
+# container's CPU share, so `docker update --cpus` is a real capacity
+# change.
+#
+# The flags are spelled out per service rather than shared through an
+# anchor: YAML cannot splice one list into another, and a harness file
+# is read far more often than it is edited, so explicit beats clever.
+# Only -name differs.
+
+services:
+  b1:
+    <<: *backend
+    container_name: snix-b1
+    ports: ["9001:8080"]
+    command: ["-name=b1", "-port=8080", "-route-cost=/cheap=5,/expensive=50", "-jitter-ms=3", "-workers=32", "-cpu-frac=0.2"]
+  b2:
+    <<: *backend
+    container_name: snix-b2
+    ports: ["9002:8080"]
+    command: ["-name=b2", "-port=8080", "-route-cost=/cheap=5,/expensive=50", "-jitter-ms=3", "-workers=32", "-cpu-frac=0.2"]
+  b3:
+    <<: *backend
+    container_name: snix-b3
+    ports: ["9003:8080"]
+    command: ["-name=b3", "-port=8080", "-route-cost=/cheap=5,/expensive=50", "-jitter-ms=3", "-workers=32", "-cpu-frac=0.2"]
+  b4:
+    <<: *backend
+    container_name: snix-b4
+    ports: ["9004:8080"]
+    command: ["-name=b4", "-port=8080", "-route-cost=/cheap=5,/expensive=50", "-jitter-ms=3", "-workers=32", "-cpu-frac=0.2"]
+  b5:
+    <<: *backend
+    container_name: snix-b5
+    ports: ["9005:8080"]
+    command: ["-name=b5", "-port=8080", "-route-cost=/cheap=5,/expensive=50", "-jitter-ms=3", "-workers=32", "-cpu-frac=0.2"]

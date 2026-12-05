@@ -5,6 +5,7 @@ package listener
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"snix/proxy/admit"
 	"snix/proxy/backendinfo"
 	"snix/proxy/budget"
 	"snix/proxy/handler"
@@ -26,6 +28,7 @@ type Listener struct {
 	h    *handler.Handler
 	info *backendinfo.BackendInfo
 	hc   *healthcheck.Check
+	gate *admit.Gate
 
 	transport      *http.Transport
 	requestTimeout time.Duration
@@ -44,6 +47,20 @@ type Listener struct {
 	// from main.go to benchmark a different ceiling.
 	Budget *budget.Budget
 
+	// Retry turns failover on and off at runtime, the same way Hedge
+	// does, so the same fault can be benchmarked both ways.
+	Retry bool
+
+	// RetryBudget caps retries, and is deliberately a *separate*
+	// bucket from Budget rather than a share of the same one.
+	//
+	// They signal different things. Hedging firing often means the
+	// pool is slow; retrying often means the pool is breaking. Share
+	// one bucket and a merely-slow pool drains it on hedges — then a
+	// backend actually dies and there are no tokens left to fail over
+	// with. The coupling bites at exactly the moment it must not.
+	RetryBudget *budget.Budget
+
 	// Benchmark instrumentation only — counted, logged every 5s by
 	// Serve, never read by any routing decision. Rip out once the
 	// hedge threshold is tuned.
@@ -55,6 +72,15 @@ type Listener struct {
 	mWonHedge    atomic.Int64
 	mNoBudget    atomic.Int64
 	mLostToError atomic.Int64
+	mNoRoom      atomic.Int64 // hedge wanted, backend at its limit
+	mShed        atomic.Int64 // 503 because the pool was full, not sick
+
+	mRetried       atomic.Int64 // failover attempts actually sent
+	mRetrySaved    atomic.Int64 // failovers that turned a 5xx into a success
+	mRetryNoTarget atomic.Int64 // nowhere healthy to fail over to
+	mRetryNoTime   atomic.Int64 // not enough client budget left
+	mRetryNoRoom   atomic.Int64 // fallback at its concurrency limit
+	mRetryNoBudget atomic.Int64 // over the retry token ceiling
 }
 
 // logMetrics prints the hedge counters every 5s for the duration of a
@@ -65,7 +91,17 @@ func (l *Listener) logMetrics() {
 			l.mRequests.Load(), l.mSkipped.Load(), l.mFired.Load(),
 			l.mNoBudget.Load(), l.mNoFallback.Load(), l.mWonPrimary.Load(),
 			l.mWonHedge.Load(), l.Budget.Tokens())
-		log.Printf("hedge: first-answer-was-an-error=%d", l.mLostToError.Load())
+		log.Printf("hedge: first-answer-was-an-error=%d no-room=%d shed=%d",
+			l.mLostToError.Load(), l.mNoRoom.Load(), l.mShed.Load())
+		log.Printf("retry: sent=%d saved=%d no-target=%d no-time=%d no-room=%d no-budget=%d tokens=%.1f",
+			l.mRetried.Load(), l.mRetrySaved.Load(), l.mRetryNoTarget.Load(),
+			l.mRetryNoTime.Load(), l.mRetryNoRoom.Load(), l.mRetryNoBudget.Load(),
+			l.RetryBudget.Tokens())
+		log.Print(l.gate.Stats())
+		log.Printf("backends: %s", l.info.Snapshot())
+		for _, b := range l.h.Backends() {
+			log.Printf("  %s%s", b, l.info.Debug(b))
+		}
 	}
 }
 
@@ -146,6 +182,103 @@ func hedgeable(r *http.Request) bool {
 	return r.Body == nil || r.Body == http.NoBody
 }
 
+// retriable reports whether this request may be sent a second time
+// *after* the first attempt has already failed.
+//
+// Deliberately not hedgeable(), even though the two look alike. A
+// hedge fires two attempts **concurrently**, so both really can
+// execute and idempotency is non-negotiable. A retry is sequential
+// and only happens once the first attempt has demonstrably failed,
+// which is a strictly weaker requirement. Reusing hedgeable() here
+// would import hedging's stricter rule into a place that does not
+// need it.
+//
+// Two conditions, and the first is the one that actually bites:
+//
+//   - No body. r.Clone *shares* the body reader rather than copying
+//     it, so the first attempt drains and closes it and the second
+//     gets "invalid Read on closed Body". Retrying anything with a
+//     body requires buffering the whole body in memory first, which
+//     breaks streaming and costs memory proportional to body size
+//     times concurrency. That is a feature with its own trade-off,
+//     named in scope and not built here.
+//
+//   - An idempotent method, per RFC 9110 9.2.2: performing it twice
+//     has the same effect as once. That is a wider set than GET —
+//     PUT and DELETE qualify too, and excluding them bought nothing.
+//
+// POST and PATCH are absent for now rather than on principle. The
+// proxy cannot know whether a given POST is idempotent; the person
+// who wrote the backend can, and nobody else can. So the intended
+// answer is a per-route opt-in flag they control, the way Envoy's
+// retry_on and HAProxy's option redispatch work — not a permanent
+// assumption made here on their behalf. Moot until body buffering
+// lands, since a POST almost always has a body.
+//
+// One exception worth naming and not taking: a *dial* failure proves
+// the request was never read, so retrying it is provably not a
+// duplicate and would be safe for any method at all (Envoy draws
+// exactly this line with retry_on: connect-failure). Useless without
+// body buffering, for the same reason.
+func retriable(r *http.Request) bool {
+	if r.Body != nil && r.Body != http.NoBody {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+// worthRetrying classifies a failed attempt by one question: did an
+// application actually answer?
+//
+// HTTP already draws the line this needs. 4xx means the *request* is
+// at fault, 5xx means the *server* is. So the proxy never has to
+// judge the request itself — it could not anyway, it has no idea what
+// the request means. It only has to notice whether a backend formed
+// an opinion. A 404 is a considered answer from a healthy backend;
+// every other backend runs the same code and will say the same thing,
+// so a second attempt is pure waste. A connection refused is not an
+// answer at all, and the request was never even read, so it cannot
+// possibly be the request's fault.
+//
+//	Retry when nobody answered. Relay when somebody answered.
+//
+// The deliberate exclusions:
+//
+//   - 503: the backend honestly saying "I am full" — which now
+//     includes Snix's own load-shed answer. Retrying a shed request
+//     is the retry storm, in one line.
+//   - 500: genuinely ambiguous, and nothing observable from out here
+//     resolves it. It could be a transient fault or a deterministic
+//     crash this exact request triggers every time. Default is not to
+//     retry; the opt-in belongs with the person who knows which kind
+//     of 500 theirs is.
+//   - A timeout or cancellation: a timeout is a *slow* backend, which
+//     is hedging's job, and by the time requestTimeout fires the
+//     client's budget is spent — a retry would only lengthen the wait
+//     for an answer nobody is still waiting for. It also makes a
+//     poison request (one so expensive it times out everywhere) self-
+//     limiting instead of load-amplifying.
+func worthRetrying(res attemptResult) bool {
+	if res.err != nil {
+		return !errors.Is(res.err, context.DeadlineExceeded) &&
+			!errors.Is(res.err, context.Canceled)
+	}
+	if res.resp == nil {
+		return true
+	}
+	switch res.resp.StatusCode {
+	case http.StatusBadGateway, http.StatusGatewayTimeout:
+		return true // plumbing talking, not the application
+	default:
+		return false
+	}
+}
+
 // attempt sends one request to backend and times it. Deliberately
 // does not touch BackendInfo or healthcheck beyond Start() — Record,
 // Fail, Observe, and Abandon are the caller's call, because a hedge
@@ -159,7 +292,11 @@ func (l *Listener) attempt(ctx context.Context, backend registry.Backend, r *htt
 	outReq.Close = false   // a client's Connection: close is about the client's connection, not ours
 	stripHopByHop(outReq.Header)
 
-	l.info.Start(backend.ID)
+	// No info.Start here: the slot was already reserved by
+	// admit.Acquire (or TryAcquire for a hedge), which is where the
+	// in-flight count went up. Incrementing again would double-count
+	// the backend's load and leak the second one, since there is only
+	// ever one release per attempt.
 	start := time.Now()
 	resp, err := l.transport.RoundTrip(outReq)
 	return attemptResult{resp: resp, latency: time.Since(start), err: err}
@@ -218,17 +355,108 @@ func (l *Listener) relay(w http.ResponseWriter, res attemptResult) {
 	io.Copy(w, res.resp.Body)
 }
 
-// settle is record plus relay: the single-attempt path, where there
-// is no second answer to fall back on.
-func (l *Listener) settle(w http.ResponseWriter, backend registry.Backend, route string, res attemptResult) {
-	if l.record(backend.ID, route, res) || res.resp != nil {
-		if res.resp == nil {
-			http.Error(w, "backend unreachable", http.StatusBadGateway)
+// retry makes one failover attempt on a different backend. Reports
+// the attempt, the backend it went to, and whether it happened at
+// all.
+//
+// Immediate failover, no backoff, no jitter — and that is a decision,
+// not an omission. Backoff exists to give the *failed* thing time to
+// recover, and this never goes back to it: it goes to a healthy
+// sibling that is ready now. Waiting would be pure cost to a client
+// still sitting there. Jitter de-synchronises many clients hammering
+// one target; Snix is one process, and RetryBudget already caps total
+// extra load. Retrying the *same* backend is the case that would need
+// backoff, and it only makes sense when there is no sibling — at
+// which point this is not a load balancer.
+//
+// Order of the gates below is deliberate. Target selection comes
+// before the deadline check because the check needs to know which
+// backend,
+// and TryAcquire comes before the budget so a token is never spent on
+// a retry that capacity then blocks — the same bug already fixed once
+// on the hedge path. A slot taken and then refused by the budget is
+// handed straight back with Abandon, which is the release that feeds
+// neither the latency estimate nor probation.
+func (l *Listener) retry(ctx context.Context, r *http.Request,
+	failed registry.Backend, res attemptResult) (attemptResult, registry.Backend, bool) {
+
+	var none registry.Backend
+	if !l.Retry || !retriable(r) || !worthRetrying(res) {
+		return attemptResult{}, none, false
+	}
+
+	// DecideExcluding, not DecideFallback: see that method's doc for
+	// why the hedge's chooser is the wrong one here.
+	fallback, err := l.h.DecideExcluding(r, failed.ID)
+	if err != nil {
+		l.mRetryNoTarget.Add(1)
+		return attemptResult{}, none, false
+	}
+
+	// Enough of the client's own budget left for this to be worth
+	// doing. If the fallback cannot plausibly answer in the time
+	// remaining, the retry spends real capacity producing an answer
+	// that arrives after the client has gone.
+	if d, ok := ctx.Deadline(); ok {
+		if time.Until(d) < l.info.ExpectedLatency(fallback.ID, r.URL.Path) {
+			l.mRetryNoTime.Add(1)
+			return attemptResult{}, none, false
+		}
+	}
+
+	if !l.gate.TryAcquire(fallback) {
+		l.mRetryNoRoom.Add(1)
+		return attemptResult{}, none, false
+	}
+	if !l.RetryBudget.Allow() {
+		l.info.Abandon(fallback.ID)
+		l.mRetryNoBudget.Add(1)
+		return attemptResult{}, none, false
+	}
+
+	l.mRetried.Add(1)
+	return l.attempt(ctx, fallback, r), fallback, true
+}
+
+// settle is record plus relay for the single-attempt path, with one
+// failover attempt when the first answer turns out not to be an
+// answer at all.
+//
+// Retry is only possible here because record (bookkeeping) and relay
+// (writing to the client) are separate calls. At the moment the
+// failure is known, nothing has been sent to the client yet, so there
+// is still a choice to make. That split was built for hedging; retry
+// gets it for free.
+func (l *Listener) settle(ctx context.Context, w http.ResponseWriter, r *http.Request,
+	backend registry.Backend, res attemptResult) {
+
+	route := r.URL.Path
+	if l.record(backend.ID, route, res) {
+		l.relay(w, res)
+		return
+	}
+
+	if res2, fallback, ok := l.retry(ctx, r, backend, res); ok {
+		if l.record(fallback.ID, route, res2) {
+			l.mRetrySaved.Add(1) // a 502 the client never saw
+			closeBody(res)
+			l.relay(w, res2)
 			return
 		}
-		// A failed-but-answered attempt still gets passed through, so
-		// the client sees the backend's own 503 rather than a 502
-		// invented here.
+		// The retry failed too. Prefer whichever attempt actually
+		// answered, and the second attempt is the fresher news.
+		if res2.resp != nil {
+			closeBody(res)
+			l.relay(w, res2)
+			return
+		}
+		closeBody(res2)
+	}
+
+	// A failed-but-answered attempt still gets passed through, so the
+	// client sees the backend's own status rather than a 502 invented
+	// here.
+	if res.resp != nil {
 		l.relay(w, res)
 		return
 	}
@@ -286,13 +514,14 @@ func closeBody(res attemptResult) {
 	}
 }
 
-func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *healthcheck.Check) *Listener {
+func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *healthcheck.Check, gate *admit.Gate) *Listener {
 	connectTimeout := 2 * time.Second
 	return &Listener{
 		addr: addr,
 		h:    h,
 		info: info,
 		hc:   hc,
+		gate: gate,
 		transport: &http.Transport{
 			DialContext: (&net.Dialer{
 				Timeout: connectTimeout,
@@ -312,22 +541,53 @@ func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *hea
 		// the Tail-at-Scale figure; the burst exists so a brief spell
 		// of stalls is covered without banking hedges indefinitely.
 		Budget: budget.New(0.05, 10),
+		// Retries get their own, slightly more generous ceiling: a
+		// retry is not speculative work, the first attempt really did
+		// fail, so refusing one costs the client a request rather
+		// than a few milliseconds. Still capped, because unbounded
+		// retries are the textbook way to turn one dead backend into
+		// an outage.
+		RetryBudget: budget.New(0.10, 20),
 	}
 }
 
 // ServeHTTP handles one client request: ask Handler for a decision,
 // forward to the chosen backend, relay the response back.
+//
+// Order matters in the first two statements: the request's timeout
+// budget is created *before* anything is decided, because the queue
+// wait inside admit.Acquire has to be clamped against it. Decide
+// first and time second, and the queue wait would sit outside the
+// only deadline the client knows about.
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	backend, err := l.h.Decide(r)
-	if err != nil {
-		// Failure mode: all backends down.
-		log.Printf("503: %v", err)
-		http.Error(w, "no healthy backend available", http.StatusServiceUnavailable)
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), l.requestTimeout)
 	defer cancel()
+
+	// Returns a backend with a slot already reserved. Every path out
+	// of this function must release that slot exactly once, via
+	// Record, Fail or Abandon.
+	backend, err := l.gate.Acquire(ctx, r)
+	if err != nil {
+		switch {
+		case errors.Is(err, admit.ErrQueueTimeout), errors.Is(err, admit.ErrQueueFull):
+			// Shed because the pool is busy, not because it is sick.
+			// Logged apart from the failure case below and counted
+			// separately, because "I refused work I could not do" and
+			// "I have nowhere to send this" look identical to a client
+			// and need to be told apart in a benchmark.
+			//
+			// No Retry-After: a constant value re-synchronises exactly
+			// the clients just shed, which is the thundering herd that
+			// jitter exists to break. A jittered one would be honest,
+			// and is a deliberate non-goal for this scope.
+			l.mShed.Add(1)
+			http.Error(w, "backend pool at capacity", http.StatusServiceUnavailable)
+		default:
+			log.Printf("503: %v", err)
+			http.Error(w, "no healthy backend available", http.StatusServiceUnavailable)
+		}
+		return
+	}
 
 	// hedgeable() covers method and body (see its doc).
 	//
@@ -336,11 +596,12 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// mean its score never updates, so it stays at the top of the
 	// ranking while quietly degrading.
 	l.mRequests.Add(1)
-	l.Budget.Credit() // every request earns a fraction of a hedge
+	l.Budget.Credit()      // every request earns a fraction of a hedge
+	l.RetryBudget.Credit() // and a fraction of a retry, from its own bucket
 	if !l.Hedge || !hedgeable(r) || l.info.Stale(backend.ID, r.URL.Path) {
 		l.mSkipped.Add(1)
 		res := l.attempt(ctx, backend, r)
-		l.settle(w, backend, r.URL.Path, res)
+		l.settle(ctx, w, r, backend, res)
 		return
 	}
 
@@ -367,7 +628,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case res := <-primaryCh:
 		// Answered inside the threshold: the common case, no hedge.
-		l.settle(w, backend, r.URL.Path, res)
+		l.settle(ctx, w, r, backend, res)
 		return
 	case <-timer.C:
 	}
@@ -378,19 +639,39 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Nowhere worth hedging to — pool too degraded, or no other
 		// candidate. Wait the primary out, exactly as if no timer had
 		// fired.
-		l.settle(w, backend, r.URL.Path, <-primaryCh)
+		l.settle(ctx, w, r, backend, <-primaryCh)
 		return
 	}
 
-	// Budget is checked last, once a hedge is actually about to be
-	// sent. Checking it earlier spent a token on hedges that were
-	// then abandoned for want of a fallback, which quietly held the
-	// realised hedge rate below the configured ceiling — and starved
-	// the bucket exactly when a degraded pool recovered and hedging
-	// began to pay again.
+	// A hedge needs a slot on the fallback, and unlike a real request
+	// it never waits for one: TryAcquire is non-blocking. A hedge
+	// exists only to spend spare capacity, so "there is no spare
+	// capacity" is a complete answer — and a hedge that queued would
+	// be the purest form of the feedback loop the budget exists to
+	// stop, extra load admitted precisely because the pool is too
+	// busy to answer.
+	if !l.gate.TryAcquire(fallback) {
+		l.mNoRoom.Add(1)
+		l.settle(ctx, w, r, backend, <-primaryCh)
+		return
+	}
+
+	// Budget is checked after the slot, and the slot is handed back if
+	// the budget refuses. Both orders have a flaw and this is the
+	// cheaper one: checking the budget first spends a token on a hedge
+	// that the limit then blocks, which is the bug already fixed once
+	// here — it held the realised hedge rate below the configured
+	// ceiling and starved the bucket exactly when a degraded pool
+	// recovered. Holding a slot for the microsecond it takes to read a
+	// token costs nothing by comparison.
+	//
+	// Abandon, not Fail: nothing failed, and Abandon is the release
+	// that deliberately feeds neither the latency estimate nor
+	// probation.
 	if !l.Budget.Allow() {
+		l.info.Abandon(fallback.ID)
 		l.mNoBudget.Add(1)
-		l.settle(w, backend, r.URL.Path, <-primaryCh)
+		l.settle(ctx, w, r, backend, <-primaryCh)
 		return
 	}
 
