@@ -8,6 +8,7 @@
 package healthcheck
 
 import (
+	"log"
 	"sync"
 	"time"
 
@@ -75,6 +76,26 @@ type Check struct {
 	mu       sync.Mutex
 	reg      *registry.Registry
 	backends map[string]*backendState
+
+	// OnRecover is called once each time a backend goes dead ->
+	// healthy, so whoever owns that backend's learned state can throw
+	// it away. Nil means nobody is listening.
+	//
+	// A recovered backend is a cold start: whatever it learned before
+	// it died describes a process that no longer exists, and it may
+	// have come back with less capacity than it left with. Measured 28
+	// Nov 2026: without a reset, b5 came back on the limit frozen at
+	// its death, and a controller walking a stale-high limit down is
+	// the direction it converges in worst.
+	//
+	// Called with c.mu NOT held — same rule as backendinfo.OnRelease.
+	// The hook takes backendinfo's lock, and nothing else in the proxy
+	// takes c.mu then b.mu; calling it under c.mu would invent a lock
+	// order the rest of the code does not follow.
+	//
+	// Set once at startup, before any request is served, and never
+	// written again — which is why reading it outside c.mu is safe.
+	OnRecover func(backendID string)
 }
 
 func New(reg *registry.Registry) *Check {
@@ -93,6 +114,16 @@ func New(reg *registry.Registry) *Check {
 // latency is unused by the probation trigger itself (see package doc)
 // but is part of the fixed signature — Listener passes it regardless.
 func (c *Check) Observe(backendID string, latency time.Duration, err error) {
+	// Split in two so the state machine can keep its defer'd unlock
+	// while OnRecover still runs after the lock is released.
+	if c.observe(backendID, err) && c.OnRecover != nil {
+		c.OnRecover(backendID)
+	}
+}
+
+// observe is Observe's state machine, run under c.mu. Reports whether
+// this call moved the backend dead -> healthy.
+func (c *Check) observe(backendID string, err error) (recovered bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -108,6 +139,7 @@ func (c *Check) Observe(backendID string, latency time.Duration, err error) {
 			s.continuousErrors++
 			if s.continuousErrors == 3 {
 				s.state = stateProbation
+				log.Printf("health: %s healthy -> probation (3 errors in a row, last: %v)", backendID, err)
 				s.probationSeen = 0
 				s.probationGood = 0
 				s.lastTransition = time.Now()
@@ -127,9 +159,11 @@ func (c *Check) Observe(backendID string, latency time.Duration, err error) {
 			if successRate < 80 {
 				s.state = stateDead
 				c.reg.SetHealthy(backendID, false)
+				log.Printf("health: %s probation -> dead (%.0f%% of %d succeeded)", backendID, successRate, s.probationSeen)
 			} else {
 				s.state = stateHealthy
 				s.continuousErrors = 0
+				log.Printf("health: %s probation -> healthy (%.0f%% of %d succeeded)", backendID, successRate, s.probationSeen)
 			}
 			s.probationSeen = 0
 			s.probationGood = 0
@@ -145,10 +179,13 @@ func (c *Check) Observe(backendID string, latency time.Duration, err error) {
 			s.state = stateHealthy
 			s.continuousErrors = 0
 			c.reg.SetHealthy(backendID, true)
+			recovered = true
+			log.Printf("health: %s dead -> healthy (half-open probe succeeded)", backendID)
 		}
 		// err != nil: stays dead, cooldown restarts either way.
 		s.lastTransition = time.Now()
 	}
+	return recovered
 }
 
 // Stable reports whether a backend is in good shape right now — not

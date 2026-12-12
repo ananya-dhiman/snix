@@ -463,6 +463,36 @@ func (b *BackendInfo) Abandon(backendID string) {
 	}
 }
 
+// Reset throws away everything learned about backendID's speed and
+// capacity, so it is treated exactly like a backend seen for the
+// first time: limit back to Policy.Min, every route cell gone. Wired
+// to healthcheck's OnRecover — a backend back from dead is a cold
+// start, and limitValue's doc explains why a cold start has to begin
+// at the floor (the first window defines "no queueing").
+//
+// Route cells go too, not just the limit. Kept, the old noLoad would
+// judge the new process against the dead one's baseline, and the old
+// peak EWMA is the number that rated a black-holed backend the
+// fastest in the pool. Losing them costs a few requests of Stale()
+// (no hedging to it until 5 fresh samples), which is right for a
+// backend that was just untrusted.
+//
+// Deliberately NOT reset:
+//   - outstanding: requests may still be in flight to it. Their
+//     release (Record/Fail/Abandon) decrements, so zeroing it here
+//     would drive it negative and the backend would read emptier than
+//     it is forever.
+//   - attempts / lastAttempt: backendAverage compares attempts to
+//     outstanding, so resetting one without the other breaks that.
+//
+// Does not call OnRelease: no slot was freed.
+func (b *BackendInfo) Reset(backendID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.limits, backendID)
+	delete(b.routeLatency, backendID)
+}
+
 // Score returns the ranking number for backendID on this route —
 // lower is better. Handler picks whichever healthy backend has the
 // lowest Score for the incoming request's route.

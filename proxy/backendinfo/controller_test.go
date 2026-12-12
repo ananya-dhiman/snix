@@ -197,3 +197,33 @@ func TestGradientFallsOnPartialQueueing(t *testing.T) {
 	}
 	t.Logf("baseline %.2f -> %.2f under partial queueing. %s", base, g, b.Debug("b1"))
 }
+
+// A backend back from dead must be a cold start: limit at the floor,
+// no route data — but its in-flight count untouched, because requests
+// sent before the reset still have to release their slots.
+func TestResetIsAColdStartThatKeepsInFlight(t *testing.T) {
+	b := adaptive(16)
+	feed(b, "/cheap", 5*time.Millisecond, 2, 10)
+	b.mu.Lock()
+	b.limits["b1"] = 12 // as if it had grown before it died
+	b.mu.Unlock()
+
+	b.Acquire("b1") // one request still in flight across the reset
+
+	b.Reset("b1")
+
+	if got := b.Limit("b1"); got != 2 {
+		t.Fatalf("limit after Reset = %d, want the floor 2", got)
+	}
+	if !b.Stale("b1", "/cheap") {
+		t.Fatalf("route cell survived Reset: %s", b.Debug("b1"))
+	}
+	if got := b.outstanding["b1"]; got != 1 {
+		t.Fatalf("Reset touched outstanding: %d, want 1", got)
+	}
+
+	b.Record("b1", "/cheap", 5*time.Millisecond) // the in-flight one finishes
+	if got := b.outstanding["b1"]; got != 0 {
+		t.Fatalf("outstanding after release = %d, want 0 (negative means Reset zeroed it)", got)
+	}
+}

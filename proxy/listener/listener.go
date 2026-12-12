@@ -73,6 +73,7 @@ type Listener struct {
 	mNoBudget    atomic.Int64
 	mLostToError atomic.Int64
 	mNoRoom      atomic.Int64 // hedge wanted, backend at its limit
+	mBeaten      atomic.Int64 // primaries that lost to a hedge, reported to healthcheck
 	mShed        atomic.Int64 // 503 because the pool was full, not sick
 
 	mRetried       atomic.Int64 // failover attempts actually sent
@@ -91,8 +92,8 @@ func (l *Listener) logMetrics() {
 			l.mRequests.Load(), l.mSkipped.Load(), l.mFired.Load(),
 			l.mNoBudget.Load(), l.mNoFallback.Load(), l.mWonPrimary.Load(),
 			l.mWonHedge.Load(), l.Budget.Tokens())
-		log.Printf("hedge: first-answer-was-an-error=%d no-room=%d shed=%d",
-			l.mLostToError.Load(), l.mNoRoom.Load(), l.mShed.Load())
+		log.Printf("hedge: first-answer-was-an-error=%d no-room=%d shed=%d beaten-reported=%d",
+			l.mLostToError.Load(), l.mNoRoom.Load(), l.mShed.Load(), l.mBeaten.Load())
 		log.Printf("retry: sent=%d saved=%d no-target=%d no-time=%d no-room=%d no-budget=%d tokens=%.1f",
 			l.mRetried.Load(), l.mRetrySaved.Load(), l.mRetryNoTarget.Load(),
 			l.mRetryNoTime.Load(), l.mRetryNoRoom.Load(), l.mRetryNoBudget.Load(),
@@ -473,14 +474,19 @@ func (l *Listener) settle(ctx context.Context, w http.ResponseWriter, r *http.Re
 // healthy backend ever will. So a failed first answer is recorded
 // (it really did fail) and then set aside, and resolve keeps waiting
 // on the other attempt instead of relaying the error.
+//
+// otherIsPrimary says whether the attempt still running is the
+// original request — true when the hedge answered first. Only then is
+// losing evidence against the loser: see errBeatenByHedge.
 func (l *Listener) resolve(w http.ResponseWriter, route string,
 	first registry.Backend, res attemptResult,
-	other registry.Backend, otherCh <-chan attemptResult, cancelOther context.CancelFunc) {
+	other registry.Backend, otherCh <-chan attemptResult, cancelOther context.CancelFunc,
+	otherIsPrimary bool) {
 
 	if l.record(first.ID, route, res) {
 		// Clean answer: cancel the loser and hand it to discard.
 		cancelOther()
-		go l.discard(other.ID, otherCh)
+		go l.discard(other.ID, otherCh, otherIsPrimary)
 		l.relay(w, res)
 		return
 	}
@@ -687,10 +693,10 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case res := <-primaryCh:
 		l.mWonPrimary.Add(1)
-		l.resolve(w, r.URL.Path, backend, res, fallback, hedgeCh, cancelHedge)
+		l.resolve(w, r.URL.Path, backend, res, fallback, hedgeCh, cancelHedge, false)
 	case res := <-hedgeCh:
 		l.mWonHedge.Add(1)
-		l.resolve(w, r.URL.Path, fallback, res, backend, primaryCh, cancelPrimary)
+		l.resolve(w, r.URL.Path, fallback, res, backend, primaryCh, cancelPrimary, true)
 	}
 }
 
@@ -699,17 +705,45 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // connection out of circulation, and drops the backend's in-flight
 // count via Abandon.
 //
-// Deliberately not Record/Fail/Observe: losing a race is not a
-// backend failure and not a latency sample. Feeding it to Observe
-// would push a perfectly healthy backend toward probation every time
-// it came second.
-func (l *Listener) discard(backendID string, ch <-chan attemptResult) {
+// Never Record or Fail: a cancelled attempt is not a latency sample.
+// Abandon is the release, exactly once, whatever happens next.
+//
+// beaten is true when the loser is the *primary*, which is reported
+// to healthcheck as a failure — see errBeatenByHedge for why that is
+// evidence and a losing hedge is not.
+func (l *Listener) discard(backendID string, ch <-chan attemptResult, beaten bool) {
 	res := <-ch
 	if res.resp != nil {
 		res.resp.Body.Close()
 	}
 	l.info.Abandon(backendID)
+	if beaten {
+		l.mBeaten.Add(1)
+		l.hc.Observe(backendID, res.latency, errBeatenByHedge)
+	}
 }
+
+// errBeatenByHedge is what healthcheck is told when a primary loses a
+// hedge race. Decided 12 Dec 2026.
+//
+// Before this, a race loser was never reported, on the reasoning that
+// coming second is not a failure. The black-hole experiment (28 Nov)
+// showed the cost: against a paused backend the primary loses *every*
+// race, each one was silently Abandoned, and healthcheck saw nothing
+// at all for 30s while hedging hid the fault from it. The client was
+// fine; the proxy learned nothing.
+//
+// Why a beaten primary is evidence: it had already run past 4x its
+// route's expected latency (that is what fired the hedge) AND a
+// sibling then answered first. A losing *hedge* is not — it only came
+// second to a primary that was already late.
+//
+// Why this does not punish healthy backends: healthcheck only enters
+// probation on 3 errors in a row, and any success in between resets
+// the count. A backend stalling 5% of the time loses three races back
+// to back about once in 8,000; a black hole loses every one, and is in
+// probation after three.
+var errBeatenByHedge = errors.New("primary beaten by hedge")
 
 // Serve blocks in Accept() — http.Server's own accept loop.
 func (l *Listener) Serve() error {

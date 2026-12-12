@@ -82,6 +82,8 @@ func main() {
 		Probe:     *limitProbe,
 	}
 	hc := healthcheck.New(reg)
+	// A backend back from dead is a cold start — see Reset.
+	hc.OnRecover = info.Reset
 	h := handler.New(reg, info, hc)
 
 	// admit.New publishes MaxConn and Mode onto info and registers the
