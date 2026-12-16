@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: snix
+    type: file
+    # Dashboards are files in the repo, not state in Grafana's
+    # database: edits made in the UI are lost on restart unless
+    # exported back to grafana/dashboards/snix.json.
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

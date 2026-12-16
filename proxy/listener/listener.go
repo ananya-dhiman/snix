@@ -20,7 +20,10 @@ import (
 	"snix/proxy/budget"
 	"snix/proxy/handler"
 	"snix/proxy/healthcheck"
+	"snix/proxy/metrics"
 	"snix/proxy/registry"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type Listener struct {
@@ -60,6 +63,10 @@ type Listener struct {
 	// backend actually dies and there are no tokens left to fail over
 	// with. The coupling bites at exactly the moment it must not.
 	RetryBudget *budget.Budget
+
+	// Metrics records request and attempt latency for Prometheus. Nil
+	// is valid and records nothing. Set from main.go before Serve.
+	Metrics *metrics.Metrics
 
 	// Benchmark instrumentation only — counted, logged every 5s by
 	// Serve, never read by any routing decision. Rip out once the
@@ -319,6 +326,7 @@ func (l *Listener) record(backendID, route string, res attemptResult) bool {
 		// fed.
 		l.info.Fail(backendID)
 		l.hc.Observe(backendID, res.latency, res.err)
+		l.Metrics.ObserveAttempt(backendID, false, res.latency)
 		return false
 	}
 
@@ -332,11 +340,13 @@ func (l *Listener) record(backendID, route string, res attemptResult) bool {
 	if backendFailed {
 		l.info.Fail(backendID)
 		l.hc.Observe(backendID, res.latency, fmt.Errorf("backend returned %d", res.resp.StatusCode))
+		l.Metrics.ObserveAttempt(backendID, false, res.latency)
 		return false
 	}
 
 	l.info.Record(backendID, route, res.latency)
 	l.hc.Observe(backendID, res.latency, nil)
+	l.Metrics.ObserveAttempt(backendID, true, res.latency)
 	return true
 }
 
@@ -566,6 +576,14 @@ func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *hea
 // first and time second, and the queue wait would sit outside the
 // only deadline the client knows about.
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Timed from the very top, so queue wait is inside the number:
+	// this is the client's view. The status is captured by wrapping w,
+	// since every exit path below writes its own.
+	start := time.Now()
+	sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+	w = sw
+	defer func() { l.Metrics.ObserveRequest(r.URL.Path, sw.code, time.Since(start)) }()
+
 	ctx, cancel := context.WithTimeout(r.Context(), l.requestTimeout)
 	defer cancel()
 
@@ -755,4 +773,84 @@ func (l *Listener) Serve() error {
 	}
 	log.Printf("listening on %s", l.addr)
 	return srv.ListenAndServe()
+}
+
+// statusWriter remembers the status code a response was sent with, so
+// the request histogram can be labelled by it. Every exit path in
+// ServeHTTP writes its own status (relay, http.Error), so the wrapper
+// is the one place that sees them all.
+type statusWriter struct {
+	http.ResponseWriter
+	code  int
+	wrote bool
+}
+
+func (s *statusWriter) WriteHeader(code int) {
+	if !s.wrote {
+		s.code, s.wrote = code, true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+// Write without WriteHeader means an implicit 200, which is already
+// the default in code.
+func (s *statusWriter) Write(b []byte) (int, error) {
+	s.wrote = true
+	return s.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the real writer through
+// this wrapper (for Flush, deadlines), per the net/http convention.
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// Collectors exposes the counters logMetrics prints as Prometheus
+// counters, read from the same atomics at scrape time. One metric
+// name per mechanism, with result as a label, so one PromQL
+// expression (sum by (result) (rate(...))) plots a whole mechanism's
+// outcomes as a stacked graph.
+func (l *Listener) Collectors() []prometheus.Collector {
+	counter := func(name, help, result string, v *atomic.Int64) prometheus.Collector {
+		return prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name:        name,
+			Help:        help,
+			ConstLabels: prometheus.Labels{"result": result},
+		}, func() float64 { return float64(v.Load()) })
+	}
+	const hedgeHelp = "Hedge decisions by result. fired = hedges actually sent; won_* = which attempt answered first."
+	const retryHelp = "Failover decisions by result. sent = retries actually made; saved = a 5xx the client never saw."
+	return []prometheus.Collector{
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "snix_requests_admitted_total",
+			Help: "Requests that got a backend slot (past admission control).",
+		}, func() float64 { return float64(l.mRequests.Load()) }),
+
+		counter("snix_hedges_total", hedgeHelp, "fired", &l.mFired),
+		counter("snix_hedges_total", hedgeHelp, "won_primary", &l.mWonPrimary),
+		counter("snix_hedges_total", hedgeHelp, "won_hedge", &l.mWonHedge),
+		counter("snix_hedges_total", hedgeHelp, "no_budget", &l.mNoBudget),
+		counter("snix_hedges_total", hedgeHelp, "no_room", &l.mNoRoom),
+		counter("snix_hedges_total", hedgeHelp, "no_fallback", &l.mNoFallback),
+		counter("snix_hedges_total", hedgeHelp, "first_answer_error", &l.mLostToError),
+
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "snix_primaries_beaten_total",
+			Help: "Primaries that lost a hedge race, reported to healthcheck as failures.",
+		}, func() float64 { return float64(l.mBeaten.Load()) }),
+
+		counter("snix_retries_total", retryHelp, "sent", &l.mRetried),
+		counter("snix_retries_total", retryHelp, "saved", &l.mRetrySaved),
+		counter("snix_retries_total", retryHelp, "no_target", &l.mRetryNoTarget),
+		counter("snix_retries_total", retryHelp, "no_time", &l.mRetryNoTime),
+		counter("snix_retries_total", retryHelp, "no_room", &l.mRetryNoRoom),
+		counter("snix_retries_total", retryHelp, "no_budget", &l.mRetryNoBudget),
+
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "snix_hedge_budget_tokens",
+			Help: "Hedge tokens banked. Pinned at 0 under load means the 5% ceiling is binding.",
+		}, l.Budget.Tokens),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "snix_retry_budget_tokens",
+			Help: "Retry tokens banked. Pinned at 0 means failover is being refused.",
+		}, l.RetryBudget.Tokens),
+	}
 }

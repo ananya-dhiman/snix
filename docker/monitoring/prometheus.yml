@@ -1,0 +1,14 @@
+global:
+  # 5s, not the 15s default. snix's interesting events are short: a
+  # backend goes dead in ~2s, the limit regrows over ~15s. At 15s a
+  # whole probation episode can fall between two scrapes. Counters
+  # still count every event either way; the interval only sets how
+  # finely the graph can place them in time.
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: snix
+    static_configs:
+      # The proxy's admin port (-admin, default :8091) on the host.
+      - targets: ["host.docker.internal:8091"]

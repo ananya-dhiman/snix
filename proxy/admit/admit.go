@@ -69,6 +69,8 @@ import (
 	"snix/proxy/backendinfo"
 	"snix/proxy/handler"
 	"snix/proxy/registry"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // The three ways Acquire can refuse. All three end as a 503 to the
@@ -341,4 +343,30 @@ func (g *Gate) Stats() string {
 		g.MAdmittedFast.Load(), g.MQueued.Load(), g.MAdmittedSlow.Load(),
 		g.MQueueTimeout.Load(), g.MQueueFull.Load(), g.MNoRoom.Load(),
 		g.waiting.Load())
+}
+
+// Collectors exposes the admission counters to Prometheus, read from
+// the same atomics Stats prints.
+//
+// queue_timeout + queue_full is the shed rate: requests refused
+// because the pool was busy, not sick.
+func (g *Gate) Collectors() []prometheus.Collector {
+	const help = "Admission decisions by result. queue_timeout and queue_full are sheds (503 because the pool was busy)."
+	counter := func(result string, v *atomic.Int64) prometheus.Collector {
+		return prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name:        "snix_admission_total",
+			Help:        help,
+			ConstLabels: prometheus.Labels{"result": result},
+		}, func() float64 { return float64(v.Load()) })
+	}
+	return []prometheus.Collector{
+		counter("fast", &g.MAdmittedFast),
+		counter("admitted_after_wait", &g.MAdmittedSlow),
+		counter("queue_timeout", &g.MQueueTimeout),
+		counter("queue_full", &g.MQueueFull),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "snix_queue_waiting",
+			Help: "Requests currently waiting for a backend slot.",
+		}, func() float64 { return float64(g.waiting.Load()) }),
+	}
 }

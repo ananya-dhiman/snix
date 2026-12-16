@@ -4,8 +4,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"snix/proxy/admit"
 	"snix/proxy/backendinfo"
@@ -14,6 +19,7 @@ import (
 	"snix/proxy/healthcheck"
 	"snix/proxy/limit"
 	"snix/proxy/listener"
+	"snix/proxy/metrics"
 	"snix/proxy/registry"
 )
 
@@ -52,6 +58,13 @@ func main() {
 	limitMax := flag.Float64("limit-max", limit.Default.Max, "ceiling on the adaptive limit")
 	limitFloor := flag.Float64("limit-floor", limit.Default.Floor, "lowest gradient a single update may act on")
 	limitProbe := flag.Float64("limit-probe", limit.Default.Probe, "growth headroom, as a multiple of sqrt(limit)")
+	// Observability. A separate port, so a scrape never passes through
+	// admission control: under overload, exactly when the numbers
+	// matter, /metrics on the data port would be shed like any other
+	// request. It also keeps internals off the port clients can reach.
+	adminAddr := flag.String("admin", ":8091", "admin listen address for /metrics; empty disables it")
+	metricRoutes := flag.String("metric-routes", "/cheap,/expensive",
+		`routes that get their own metric label; any other path is labelled "other" (bounds cardinality)`)
 	flag.Parse()
 
 	reg := registry.New()
@@ -102,6 +115,15 @@ func main() {
 	l.Retry = *retry
 	l.RetryBudget = budget.New(*retryBudget, 20)
 
+	if *adminAddr != "" {
+		m := metrics.New(splitList(*metricRoutes))
+		l.Metrics = m
+		cs := []prometheus.Collector{m, metrics.NewPoolCollector(h, info, hc, m, mode != backendinfo.LimitOff)}
+		cs = append(cs, l.Collectors()...)
+		cs = append(cs, gate.Collectors()...)
+		serveAdmin(*adminAddr, cs)
+	}
+
 	fmt.Print(banner)
 	for _, b := range reg.All() {
 		log.Printf("backend %s -> %s", b.ID, b.Address)
@@ -140,6 +162,42 @@ func parsePool(spec string) []poolEntry {
 			log.Fatalf("-backends entry %q has no address", entry)
 		}
 		out = append(out, poolEntry{id: id, addr: addr})
+	}
+	return out
+}
+
+// serveAdmin starts the admin server in the background.
+//
+// A private registry rather than prometheus.DefaultRegisterer: the
+// default is global state any imported package can write to, and it
+// makes "what does snix export" impossible to answer by reading main.
+//
+// Go runtime and process collectors are included on purpose. Goroutine
+// count is the cheapest leak detector there is for a proxy that spawns
+// a goroutine per hedge, and GC pauses land inside measured latency.
+func serveAdmin(addr string, cs []prometheus.Collector) {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	reg.MustRegister(cs...)
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	go func() {
+		log.Printf("admin (metrics) on %s", addr)
+		log.Fatal(http.ListenAndServe(addr, mux))
+	}()
+}
+
+// splitList parses a comma-separated flag, dropping blanks.
+func splitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
 	}
 	return out
 }

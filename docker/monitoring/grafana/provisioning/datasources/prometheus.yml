@@ -1,0 +1,14 @@
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    # Fixed uid so the dashboard JSON can reference it by name instead
+    # of a random id generated on first boot.
+    uid: prometheus
+    url: http://prometheus:9090
+    access: proxy
+    isDefault: true
+    jsonData:
+      # Tells Grafana the scrape interval, so $__rate_interval comes out
+      # at 4 scrapes (20s): the shortest window rate() can be trusted on.
+      timeInterval: 5s

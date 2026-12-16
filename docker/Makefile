@@ -8,11 +8,12 @@
 # stay as a healthy control group.
 
 COMPOSE := docker compose -f compose.yml
+MONITOR := docker compose -f monitoring/compose.yml
 TARGET  ?= b5
 CPUS    ?= 0.25
 POOL    := b1=localhost:9001,b2=localhost:9002,b3=localhost:9003,b4=localhost:9004,b5=localhost:9005
 
-.PHONY: help up down build rebuild ps logs status pause unpause kill recover throttle throttle-all reset pool
+.PHONY: help up down build rebuild ps logs status pause unpause kill recover throttle throttle-all reset pool monitor-up monitor-down
 
 help:
 	@echo "Pool"
@@ -31,6 +32,10 @@ help:
 	@echo "  make throttle       cut TARGET to CPUS cores (noisy neighbour)"
 	@echo "  make throttle-all   cut every backend to CPUS (correlated slowness)"
 	@echo "  make reset          unpause, restart and un-throttle everything"
+	@echo ""
+	@echo "Monitoring (independent of the pool: survives make reset/rebuild)"
+	@echo "  make monitor-up     Prometheus on :9090, Grafana on :3000 (dashboard: snix)"
+	@echo "  make monitor-down   stop them"
 	@echo ""
 	@echo "Proxy, on the host:"
 	@echo "  go run ./proxy -backends \"$(POOL)\" -limit adaptive"
@@ -140,3 +145,16 @@ reset:
 	-docker update --cpus 1.0 snix-b1 snix-b2 snix-b3 snix-b4 snix-b5 2>/dev/null
 	$(COMPOSE) up -d --wait
 	@$(MAKE) --no-print-directory status
+
+# --- monitoring ---
+
+# Separate compose project, so pool teardowns never take the graph
+# history with them. Prometheus scrapes the proxy's -admin port on the
+# host; nothing shows until the proxy is running.
+monitor-up:
+	$(MONITOR) up -d
+	@echo "Grafana:    http://localhost:3000  (dashboard: snix)"
+	@echo "Prometheus: http://localhost:9090/targets  (snix should read UP once the proxy runs)"
+
+monitor-down:
+	$(MONITOR) down

@@ -27,6 +27,7 @@
 - [Hedged requests](#hedged-requests)
 - [Per-route scoring](#per-route-scoring)
 - [Edge cases](#edge-cases)
+- [Observability](#observability)
 - [Running it](#running-it)
 
 ## How it works
@@ -171,6 +172,29 @@ Backends identical on `/cheap` (5ms), different on `/expensive` (50ms vs 200ms).
 | Whole pool slow | The concurrency limit blocks hedges before the 5% budget is needed |
 | Time spent queueing | Comes out of the request timeout, never added to it |
 
+## Observability
+
+snix serves Prometheus metrics on a separate admin port (`-admin :8091`), so a scrape never goes
+through admission control and can't be shed under overload. `make monitor-up` (in `docker/`)
+starts Prometheus on `:9090` and Grafana on `:3000` with the `snix` dashboard provisioned. It
+runs as its own compose project, so pool restarts don't wipe the graph history.
+
+| Panel | Question it answers |
+|---|---|
+| Client vs backend latency | Is p99 rising, and is it the backends or snix's own queue? The gap between the lines is queue time. |
+| Requests by outcome | Am I failing, or choosing to refuse work? Sheds are split out from other 503s. |
+| Limit vs in-flight | Is the adaptive limit tracking each backend's capacity? In-flight must fall to 0 when load stops. |
+| Gradient, queue depth | Is the controller seeing queueing, and is the shared queue absorbing it? |
+| Health state | Who is in probation, dead or half-open, and for how long? |
+| Hedge / retry rate vs budget | Is speculative work under its 5% / 10% ceilings? |
+| Expected latency | The per-(backend, route) number `Score` ranks on. |
+
+Two things to know when reading it:
+- The route label only takes values from `-metric-routes` (default `/cheap,/expensive`); any other
+  path is labelled `other`. Raw paths would be unbounded cardinality.
+- A histogram p99 is an estimate interpolated inside a bucket. Benchmark numbers in this README
+  come from loadgen, which keeps every sample.
+
 ## Running it
 
 ```sh
@@ -180,6 +204,8 @@ cd .. && go run ./proxy -backends "$(cd docker && make -s pool)" -limit adaptive
 go run ./loadgen -url http://localhost:8090 -routes "/cheap=80,/expensive=20" \
   -rate 900 -settle 15s -d 60s
 ```
+
+Dashboards: `cd docker && make monitor-up`, then open http://localhost:3000.
 
 Faults (target `b5` by default): `make pause`, `make kill`, `make recover`,
 `make throttle CPUS=0.15`, `make throttle-all CPUS=0.3`, then `make reset`. The full runbook

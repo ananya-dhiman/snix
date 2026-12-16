@@ -651,6 +651,16 @@ func (b *BackendInfo) Limit(backendID string) int {
 	return b.limitFor(backendID)
 }
 
+// InFlight reports how many requests backendID has outstanding right
+// now. Instrumentation only, read by the Prometheus collector at
+// scrape time. Like Full, it is stale the moment the lock is
+// released, so no decision may read it.
+func (b *BackendInfo) InFlight(backendID string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.outstanding[backendID]
+}
+
 // Snapshot is one line of per-backend state for the metrics log:
 // in-flight count, limit, and gradient.
 //

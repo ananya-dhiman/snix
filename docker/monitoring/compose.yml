@@ -1,0 +1,45 @@
+# Prometheus + Grafana for watching snix.
+#
+# A separate compose project from the backend pool on purpose: the
+# pool is torn down and rebuilt constantly (make rebuild, make reset),
+# and if monitoring lived in the same project its history would go
+# with it. Kept apart, one graph shows a fault, the recovery and the
+# limit regrowing, across as many pool restarts as the experiment
+# needs.
+#
+# snix runs on the HOST, not in a container (see ../Dockerfile), so
+# Prometheus reaches it through host.docker.internal. On Linux that
+# name does not exist by default; extra_hosts maps it to the host's
+# gateway address.
+
+name: snix-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: snix-prometheus
+    ports: ["9090:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      # A few days is plenty for a benchmark rig, and keeps the volume
+      # from growing without bound on a laptop.
+      - --storage.tsdb.retention.time=3d
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    container_name: snix-grafana
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+    environment:
+      # Local rig only: no login screen, everyone is admin. Never ship
+      # these settings anywhere reachable.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/snix.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro

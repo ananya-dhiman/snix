@@ -215,6 +215,39 @@ func (c *Check) Stable(backendID string) bool {
 	return s.state == stateHealthy
 }
 
+// States lists every value State can return, so a metrics collector
+// can emit one series per state, 0 for the ones a backend is not in.
+// Without the zeros, a graph cannot show a backend *leaving* a state.
+var States = []string{"healthy", "probation", "dead", "half_open"}
+
+// State names a backend's current probation state, for metrics.
+//
+// "half_open" is not a separate state in the machine: it is a dead
+// backend whose cooldown has elapsed, so Healthy() lets the next
+// request through as the probe. It is reported separately because
+// on a dashboard, "dead and refusing" and "dead but about to be
+// tested" are different situations.
+func (c *Check) State(backendID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s, ok := c.backends[backendID]
+	if !ok {
+		return "healthy"
+	}
+	switch s.state {
+	case stateProbation:
+		return "probation"
+	case stateDead:
+		if time.Since(s.lastTransition) > cooldown {
+			return "half_open"
+		}
+		return "dead"
+	default:
+		return "healthy"
+	}
+}
+
 // Healthy reports whether a backend should currently receive traffic.
 // Decide() calls this directly (not registry.Backend.Healthy) because
 // this is the only place that knows a dead backend's cooldown has
