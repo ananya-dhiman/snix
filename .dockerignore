@@ -1,4 +1,6 @@
-proxy/
+# Compiled binary, if present; the proxy source itself is needed by
+# proxy.Dockerfile.
+proxy/proxy
 loadgen/
 README.md
 blog/

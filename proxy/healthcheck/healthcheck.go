@@ -2,21 +2,40 @@
 // triggered probation. A backend that keeps failing outright (not
 // just responding slowly — Score already demotes slow backends
 // continuously, and a slow-enough backend eventually times out into
-// an error anyway) gets pulled from rotation, then retried later with
-// one test request (half-open), per "The Tail at Scale" and the
-// Netflix Ribbon WeightedResponseTimeRule failure mode.
+// an error anyway) gets pulled from rotation, then re-tested later by
+// an active probe that snix sends itself, per "The Tail at Scale" and
+// the Netflix Ribbon WeightedResponseTimeRule failure mode.
+//
+// Passive in, active out. Going *into* probation and dead is decided
+// by real traffic, because real traffic is the only honest witness of
+// whether a backend serves. Coming back *out* of dead is decided by a
+// synthetic probe, because the alternative (using a real client's
+// request as the half-open test) was measured to cost that client.
+// Changed 16 Dec 2026: with b5 frozen by `docker pause`, every
+// half-open test was a real request that could not be hedged (the
+// backend's latency data had been reset at death, so Stale() blocked
+// it), waited out the full 5s request timeout, and came back as a 502:
+// ~9 clients a minute, 38 x 502 over a 5-minute freeze. A probe costs
+// no client anything; that is why Envoy and HAProxy do it this way.
 package healthcheck
 
 import (
+	"context"
+	"io"
 	"log"
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"snix/proxy/registry"
 )
 
 // Check tracks per-backend health and drives the probation state
-// machine: healthy -> probation -> half-open -> healthy or dead.
+// machine: healthy -> probation -> healthy or dead; dead -> (probe)
+// -> healthy or dead again.
 //
 // Design, decided:
 //   - healthy -> probation: 3 consecutive connection errors (err !=
@@ -26,13 +45,19 @@ import (
 //     out into an error on its own (Listener's requestTimeout).
 //   - probation: the next 20 requests to this backend are the trial.
 //     >= 80% succeed -> healthy (reset counters). Otherwise -> dead.
-//   - dead -> half_open: after a cooldown has elapsed. Healthy()
-//     returning true once the cooldown's up (even though state is
-//     still "dead") is what lets Decide() route one real request to
-//     it again — that request IS the half-open test, no separate
-//     ticker needed.
-//   - half_open: that one test request's outcome decides everything.
-//     Success -> healthy. Failure -> dead, cooldown restarts.
+//   - dead: out of rotation completely. Healthy() is false, so no
+//     real request is sent there, not even after the cooldown.
+//   - dead -> probe: once the cooldown has elapsed, Start's loop sends
+//     one synthetic request. Success -> healthy. Failure -> stays
+//     dead, cooldown restarts. While it is in flight State() reports
+//     "half_open".
+//   - Results of real requests that arrive while a backend is dead
+//     are ignored. Nothing new is routed to a dead backend, so such a
+//     result can only come from a request sent *before* the death,
+//     and it says nothing about whether the backend has recovered.
+//     Before 16 Dec 2026 a late success like that was taken for the
+//     half-open probe and resurrected the backend in the same second,
+//     skipping the cooldown (seen twice on a CPU-throttled b5).
 //
 // All decided and implemented below. Two things worth remembering,
 // not obvious from the code alone:
@@ -41,13 +66,14 @@ import (
 //     a backend is erroring during probation — it keeps its traffic
 //     share through the whole 20-request trial. Protection (full
 //     exclusion) only starts at dead.
-//   - Healthy() returning true for a dead-but-cooldown-expired backend
-//     is not a guaranteed single probe. Decide() calls Healthy() on
-//     every candidate while building its list, and Healthy() has no
-//     side effect — under concurrent load, more than one in-flight
-//     request can see "eligible" before the first one's Observe call
-//     flips the state back. Accepted gap for this scope: "probably
-//     about one test request," not "exactly one."
+//   - Exactly one probe per backend at a time: backendState.probing
+//     is set under c.mu before the probe starts. (The old real-request
+//     half-open test was "about one", since several concurrent
+//     requests could see the backend eligible at once.)
+//   - If every backend is dead, clients get a fast 503 until a probe
+//     brings one back. Under the old design the next client request
+//     would have been the test; recovery time is about the same
+//     (cooldown + one probe), but no client pays for it now.
 type healthState int
 
 const (
@@ -70,6 +96,10 @@ type backendState struct {
 	probationGood int
 
 	lastTransition time.Time
+
+	// probing is true while an active probe to this backend is in
+	// flight, so the probe loop never sends two at once.
+	probing bool
 }
 
 type Check struct {
@@ -96,20 +126,36 @@ type Check struct {
 	// Set once at startup, before any request is served, and never
 	// written again — which is why reading it outside c.mu is safe.
 	OnRecover func(backendID string)
+
+	// ProbePath is the path the active probe GETs on a dead backend.
+	// Set before Start. "/" by default: any HTTP server answers it,
+	// and "alive" here only means "serving", which is the same bar a
+	// real request is held to.
+	ProbePath string
+
+	// ProbeTimeout bounds one probe. Set before Start. Short on
+	// purpose: a healthy backend answers in milliseconds, and a probe
+	// that waited the 5s request timeout would only delay recovery.
+	ProbeTimeout time.Duration
+
+	// Probe outcomes, for metrics. Counted, never read by a decision.
+	mProbeOK   atomic.Int64
+	mProbeFail atomic.Int64
 }
 
 func New(reg *registry.Registry) *Check {
 	return &Check{
-		reg:      reg,
-		backends: make(map[string]*backendState),
+		reg:          reg,
+		backends:     make(map[string]*backendState),
+		ProbePath:    "/",
+		ProbeTimeout: time.Second,
 	}
 }
 
 // Observe feeds a completed request's outcome in and updates the
 // backend's probation state. It also writes dead/alive through to the
-// Registry via c.reg.SetHealthy, kept in sync for visibility — but
-// Decide() asks c.Healthy directly, not the Registry flag, since only
-// Healthy() knows about the cooldown override.
+// Registry via c.reg.SetHealthy, kept in sync for visibility; Decide()
+// asks c.Healthy directly, so this package stays the one authority.
 //
 // latency is unused by the probation trigger itself (see package doc)
 // but is part of the fixed signature — Listener passes it regardless.
@@ -171,21 +217,132 @@ func (c *Check) observe(backendID string, err error) (recovered bool) {
 		}
 
 	case stateDead:
-		// Decide() only routes here at all once Healthy() has already
-		// decided the cooldown elapsed — so this call IS the
-		// half-open test, even though s.state still reads "dead".
-		// One request, one verdict, no counters.
-		if err == nil {
-			s.state = stateHealthy
-			s.continuousErrors = 0
-			c.reg.SetHealthy(backendID, true)
-			recovered = true
-			log.Printf("health: %s dead -> healthy (half-open probe succeeded)", backendID)
-		}
-		// err != nil: stays dead, cooldown restarts either way.
-		s.lastTransition = time.Now()
+		// Ignored. Healthy() is false for a dead backend, so nothing
+		// new is routed here: this result belongs to a request sent
+		// before the death, and only the active probe may bring the
+		// backend back (see the package doc). It must not restart the
+		// cooldown either, or a slow backend's stale failures would
+		// keep pushing its probe back.
 	}
 	return recovered
+}
+
+// Start runs the active-probe loop until ctx is done. Call once, after
+// ProbePath and ProbeTimeout are set.
+//
+// A 1s tick rather than a timer per backend: the cooldown is 10s, so a
+// probe goes out at most a second late, and one loop is far simpler to
+// reason about than N timers that each need cancelling on recovery.
+func (c *Check) Start(ctx context.Context) {
+	client := &http.Client{
+		Timeout: c.ProbeTimeout,
+		// A fresh connection per probe. A pooled one would test a
+		// socket opened before the backend died, not whether the
+		// backend accepts new connections now.
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	probe := func(addr string) bool { return httpProbe(client, addr, c.ProbePath) }
+
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				for _, id := range c.dueForProbe() {
+					go c.runProbe(id, probe)
+				}
+			}
+		}
+	}()
+}
+
+// dueForProbe returns the dead backends whose cooldown has elapsed and
+// marks them probing, so the next tick does not pick them again.
+func (c *Check) dueForProbe() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var due []string
+	for id, s := range c.backends {
+		if s.state == stateDead && !s.probing && time.Since(s.lastTransition) > cooldown {
+			s.probing = true
+			due = append(due, id)
+		}
+	}
+	return due
+}
+
+// runProbe sends one probe to backendID and applies the verdict.
+// The probe runs with c.mu NOT held: it takes up to ProbeTimeout,
+// and every routing decision needs c.mu.
+func (c *Check) runProbe(backendID string, probe func(addr string) bool) {
+	b, ok := c.reg.Get(backendID)
+	healthy := ok && probe(b.Address)
+	if c.finishProbe(backendID, healthy) && c.OnRecover != nil {
+		c.OnRecover(backendID) // outside c.mu, same rule as Observe
+	}
+}
+
+// finishProbe records a probe's verdict under c.mu and reports whether
+// the backend recovered.
+func (c *Check) finishProbe(backendID string, healthy bool) (recovered bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s := c.backends[backendID]
+	s.probing = false
+	if s.state != stateDead {
+		return false // nothing else moves a dead backend today; defensive
+	}
+	s.lastTransition = time.Now() // either way: a new cooldown, or a new healthy spell
+	if !healthy {
+		c.mProbeFail.Add(1)
+		return false
+	}
+	c.mProbeOK.Add(1)
+	s.state = stateHealthy
+	s.continuousErrors = 0
+	c.reg.SetHealthy(backendID, true)
+	log.Printf("health: %s dead -> healthy (active probe succeeded)", backendID)
+	return true
+}
+
+// httpProbe is the probe itself: GET path on addr. Healthy means an
+// HTTP response that is not 502/503/504, the same rule listener's
+// record() applies to a real request, so a probe never holds a backend
+// to a different bar than traffic does. A 404 passes: the process is
+// up and serving, which is all "alive" means here.
+func httpProbe(client *http.Client, addr, path string) bool {
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "snix-healthcheck")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	switch resp.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return false
+	}
+	return true
+}
+
+// Collectors exposes probe outcomes to Prometheus.
+func (c *Check) Collectors() []prometheus.Collector {
+	counter := func(result string, v *atomic.Int64) prometheus.Collector {
+		return prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name:        "snix_health_probes_total",
+			Help:        "Active probes of dead backends, by result. ok = the backend came back.",
+			ConstLabels: prometheus.Labels{"result": result},
+		}, func() float64 { return float64(v.Load()) })
+	}
+	return []prometheus.Collector{counter("ok", &c.mProbeOK), counter("fail", &c.mProbeFail)}
 }
 
 // Stable reports whether a backend is in good shape right now — not
@@ -223,10 +380,10 @@ var States = []string{"healthy", "probation", "dead", "half_open"}
 // State names a backend's current probation state, for metrics.
 //
 // "half_open" is not a separate state in the machine: it is a dead
-// backend whose cooldown has elapsed, so Healthy() lets the next
-// request through as the probe. It is reported separately because
-// on a dashboard, "dead and refusing" and "dead but about to be
-// tested" are different situations.
+// backend with an active probe in flight. Reported separately because
+// on a dashboard, "dead and waiting" and "being tested right now" are
+// different situations. A probe lasts at most ProbeTimeout, so at a 5s
+// scrape interval it is often not caught at all.
 func (c *Check) State(backendID string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -239,7 +396,7 @@ func (c *Check) State(backendID string) string {
 	case stateProbation:
 		return "probation"
 	case stateDead:
-		if time.Since(s.lastTransition) > cooldown {
+		if s.probing {
 			return "half_open"
 		}
 		return "dead"
@@ -248,10 +405,10 @@ func (c *Check) State(backendID string) string {
 	}
 }
 
-// Healthy reports whether a backend should currently receive traffic.
-// Decide() calls this directly (not registry.Backend.Healthy) because
-// this is the only place that knows a dead backend's cooldown has
-// elapsed and it should be let through once as the half-open test.
+// Healthy reports whether a backend should currently receive traffic:
+// anything but dead. Probation still gets traffic, because the trial
+// needs it to measure a success rate. A dead backend gets none, even
+// after its cooldown; the active probe decides when it comes back.
 func (c *Check) Healthy(backendID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -260,8 +417,5 @@ func (c *Check) Healthy(backendID string) bool {
 	if !ok {
 		return true // never observed yet, no reason to exclude it
 	}
-	if s.state != stateDead {
-		return true
-	}
-	return time.Since(s.lastTransition) > cooldown
+	return s.state != stateDead
 }

@@ -36,6 +36,11 @@ type Listener struct {
 	transport      *http.Transport
 	requestTimeout time.Duration
 
+	// srv is built once in New and never reassigned, so Serve (on its
+	// own goroutine) and the signal path (StopKeepAlives, Shutdown)
+	// can both use it without a lock: http.Server is safe for that.
+	srv *http.Server
+
 	// Hedge turns the hedge race on and off at runtime, so the same
 	// scenario can be benchmarked both ways. Set from proxy/main.go's
 	// -hedge flag; off means every request takes the single-attempt
@@ -532,7 +537,7 @@ func closeBody(res attemptResult) {
 
 func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *healthcheck.Check, gate *admit.Gate) *Listener {
 	connectTimeout := 2 * time.Second
-	return &Listener{
+	l := &Listener{
 		addr: addr,
 		h:    h,
 		info: info,
@@ -565,6 +570,8 @@ func New(addr string, h *handler.Handler, info *backendinfo.BackendInfo, hc *hea
 		// an outage.
 		RetryBudget: budget.New(0.10, 20),
 	}
+	l.srv = &http.Server{Addr: addr, Handler: l}
+	return l
 }
 
 // ServeHTTP handles one client request: ask Handler for a decision,
@@ -763,16 +770,34 @@ func (l *Listener) discard(backendID string, ch <-chan attemptResult, beaten boo
 // probation after three.
 var errBeatenByHedge = errors.New("primary beaten by hedge")
 
-// Serve blocks in Accept() — http.Server's own accept loop.
+// Serve blocks in Accept() — http.Server's own accept loop — until
+// Shutdown is called, then returns http.ErrServerClosed.
 func (l *Listener) Serve() error {
 	go l.logMetrics() // instrumentation, see logMetrics
 
-	srv := &http.Server{
-		Addr:    l.addr,
-		Handler: l,
-	}
 	log.Printf("listening on %s", l.addr)
-	return srv.ListenAndServe()
+	return l.srv.ListenAndServe()
+}
+
+// StopKeepAlives makes every response from now on close its
+// connection. The first step of a drain.
+//
+// Why it matters: an HTTP client reuses one connection for many
+// requests, and whatever balanced that connection (kube-proxy, a cloud
+// LB) chose this pod once, when it opened. Left alone, those clients
+// keep sending down the pinned connection right up to the moment it is
+// closed under them. Closing after each response makes them reconnect,
+// and the reconnect is balanced again, onto a pod that is not leaving.
+func (l *Listener) StopKeepAlives() {
+	l.srv.SetKeepAlivesEnabled(false)
+}
+
+// Shutdown stops accepting, closes idle connections, and waits for
+// in-flight requests to finish, or for ctx to expire. A hedge's losing
+// attempt may still be releasing its slot in the background when this
+// returns; that is bookkeeping only, and nobody is waiting on it.
+func (l *Listener) Shutdown(ctx context.Context) error {
+	return l.srv.Shutdown(ctx)
 }
 
 // statusWriter remembers the status code a response was sent with, so

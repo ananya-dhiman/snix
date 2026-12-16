@@ -52,9 +52,8 @@ func (h *Handler) Backends() []string {
 
 // Decide returns the healthy backend with the lowest Score for this
 // request's route. "Healthy" is decided by hc, not registry.Backend's
-// own flag directly — hc.Healthy accounts for a dead backend whose
-// cooldown has elapsed, which Decide must let through as the
-// half-open test.
+// own flag directly: hc is the one authority on health, and a dead
+// backend stays out until hc's active probe brings it back.
 func (h *Handler) Decide(req *http.Request) (registry.Backend, error) {
 	return h.decide(req, "")
 }
@@ -77,12 +76,11 @@ func (h *Handler) Decide(req *http.Request) (registry.Backend, error) {
 //     and one killed, 22 of 23 retries were refused by this gate
 //     alone.
 //
-//   - Stable excludes a probation or half-open backend. A hedge must
-//     not touch those because a hedge that loses its race is only
-//     Abandon()ed, so it steals the half-open probe without ever
-//     reporting a verdict. A retry always goes through record(),
-//     which calls Observe, so it reports an outcome either way — it
-//     can serve as the probe instead of stealing it.
+//   - Stable excludes a backend on probation. A hedge must not touch
+//     one, because a hedge that loses its race is only Abandon()ed:
+//     it would take a trial slot without ever reporting a verdict. A
+//     retry always goes through record(), which calls Observe, so it
+//     reports an outcome either way and counts toward the trial.
 //
 // So failover is just Decide again, minus the backend that failed.
 func (h *Handler) DecideExcluding(req *http.Request, excludeID string) (registry.Backend, error) {
@@ -171,8 +169,8 @@ func (h *Handler) DecideFallback(req *http.Request, excludeID string) (registry.
 	healthy := 0
 
 	for _, b := range all {
-		// Stable, not Healthy: a probation or half-open backend is
-		// eligible for a real request but must not be hedged onto,
+		// Stable, not Healthy: a backend on probation is eligible for
+		// a real request but must not be hedged onto,
 		// and must not count toward the pool being in good shape.
 		if !h.hc.Stable(b.ID) {
 			continue

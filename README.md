@@ -28,6 +28,7 @@
 - [Per-route scoring](#per-route-scoring)
 - [Edge cases](#edge-cases)
 - [Observability](#observability)
+- [Running in a container](#running-in-a-container)
 - [Running it](#running-it)
 
 ## How it works
@@ -35,7 +36,7 @@
 | Mechanism | What it does |
 |---|---|
 | **Scoring** | `score = latency × (in-flight + 1)`, with latency as a peak EWMA per **(backend, route)**. Lowest score wins. |
-| **Health check** | 3 errors in a row puts a backend on probation. Under 80% success across the next 20 requests marks it dead. After a 10s cooldown, one request is let through as a half-open probe. |
+| **Health check** | 3 errors in a row puts a backend on probation. Under 80% success across the next 20 requests marks it dead. A dead backend gets no client traffic: after a 10s cooldown snix sends its own probe (`GET /`, 1s timeout), and only a successful probe brings it back. No client request is ever used as the test. |
 | **Hedging** | A request still unanswered at 4× its expected latency is raced against a second backend. The first *success* wins. Capped at 5% of requests. |
 | **Retry** | A failed attempt (transport error, 502, 504) fails over once to a different backend. Capped at 10%. A 503 is never retried. |
 | **Backpressure** | Each backend gets a concurrency limit inferred from latency. Overflow waits up to 200ms in one shared queue. Anything that still doesn't fit gets an honest 503. |
@@ -103,7 +104,7 @@ Five identical backends in containers (1 CPU each), proxy running natively on th
 | **One backend throttled** 1.0 → 0.15 CPU | goodput 907/s, **0% shed** | its limit → floor (gradient 0.09); the other four held at 4–7 |
 | **Hard kill**, restart after 16s | **1 × 502 in 49,783**, p99 59ms | 25 retries, 25 saved; dead in ~1s; back in ~20s, limit regrows 2 → 7 over ~15s |
 | **Whole pool throttled** to 0.3 CPU | goodput 642/s, 28% shed, **p99 251ms** | every limit → floor; 24 hedges, 151 refused (no free slot); 0 shed requests retried |
-| **Black hole** (`docker pause`, 45s) | **6 × 502 in 71,875**, p99 59ms | probation in ~1s, dead in ~2s; back after unpause |
+| **Black hole** (`docker pause`, 70s) | **0 × 502 in 107,779**, p99 55ms, max 251ms | probation and dead in ~1s; 5 failed probes while frozen, each costing no client anything; back 1s after unpause |
 
 Backends spend 20% of each request on real CPU (`-cpu-frac=0.2`) so CPU throttling actually bites.
 Pool capacity is ~1,400 req/s. Allow 10–20s of settle time while the limits climb from the floor.
@@ -162,7 +163,9 @@ Backends identical on `/cheap` (5ms), different on `/expensive` (50ms vs 200ms).
 | Case | How snix handles it |
 |---|---|
 | A dead backend refuses in microseconds, faster than any healthy reply | The first **success** wins a race, not the first result |
-| Hedging into a suspect backend | Hedge targets must be `Stable()`: not on probation, not a half-open probe |
+| Hedging into a suspect backend | Hedge targets must be `Stable()`: not on probation, not dead |
+| A request sent before a backend died, succeeding after | Ignored: only the active probe can bring a dead backend back, so a late success can't skip the cooldown |
+| Testing a dead backend | snix's own probe, never a client's request. Using a client request as the test cost ~9 × 502/min against a frozen backend (each waited the 5s timeout) |
 | Retrying the proxy's own 503s | Never retried |
 | A backend that freezes with its socket open | A primary beaten by a hedge counts as a health failure |
 | A healthy backend that stalls 5% of the time | Needs 3 lost races *in a row* to reach probation (~1 in 8,000) |
@@ -195,6 +198,30 @@ Two things to know when reading it:
 - A histogram p99 is an estimate interpolated inside a bucket. Benchmark numbers in this README
   come from loadgen, which keeps every sample.
 
+## Running in a container
+
+`cd docker && make proxy-image` builds `snix-proxy:dev`. It's distroless static, about 20MB,
+runs as non-root, and exposes 8090 (traffic) and 8091 (admin).
+
+The admin port serves the two probes a supervisor polls:
+
+| Endpoint | Answers | Deliberately does *not* check |
+|---|---|---|
+| `/healthz` (liveness) | "Is the process able to answer?" | Backends. If it did, a backend outage would make Kubernetes restart every snix pod at once. |
+| `/readyz` (readiness) | "Send traffic here?" 200, or 503 once draining | Backends. With none healthy, a fast honest 503 beats every snix pod being pulled from rotation. |
+
+On SIGTERM (or Ctrl-C), snix shuts down without dropping requests:
+
+1. `/readyz` fails, and keep-alives are switched off, so clients on pinned connections reconnect
+   elsewhere.
+2. It keeps serving for `-shutdown-delay` (5s). Load balancers notice the failing probe only
+   after a delay, and in Kubernetes endpoint removal runs alongside SIGTERM, not before it.
+3. It stops accepting and drains in-flight requests for up to `-drain-timeout` (10s).
+4. The admin port closes last, so `/readyz` and `/metrics` answer through the whole drain.
+
+Delay + drain must fit inside the supervisor's grace period. Kubernetes allows 30s by default,
+but `docker stop` allows only 10s, so use `docker stop -t 30`. A second signal exits immediately.
+
 ## Running it
 
 ```sh
@@ -206,6 +233,10 @@ go run ./loadgen -url http://localhost:8090 -routes "/cheap=80,/expensive=20" \
 ```
 
 Dashboards: `cd docker && make monitor-up`, then open http://localhost:3000.
+
+Smoke test, the same one CI runs: `./scripts/smoke.sh`. It runs 3 native backends and 10s of
+light load, and fails on any unanswered or non-2xx request. It deliberately has no latency
+thresholds.
 
 Faults (target `b5` by default): `make pause`, `make kill`, `make recover`,
 `make throttle CPUS=0.15`, `make throttle-all CPUS=0.3`, then `make reset`. The full runbook

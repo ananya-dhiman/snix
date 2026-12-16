@@ -1,0 +1,77 @@
+# CI for snix.
+#
+# Lives in network/snix/.github in the systems-journal repo; the
+# subtree push to the snix repo puts it at that repo's root, the only
+# place GitHub reads workflows from. So it runs on the snix repo only.
+#
+# Two jobs, in order:
+#   check  formatting, vet, unit tests under the race detector, and a
+#          build of everything including the backend image
+#   smoke  the proxy serving real traffic end to end (scripts/smoke.sh)
+#
+# Images are built but not pushed (decided 16 Dec 2026): publishing to
+# GHCR waits until Kubernetes actually needs to pull them (P5).
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch makes an in-progress run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt-formatted:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      # -race matters more than the tests themselves: snix is mostly
+      # shared state behind mutexes, and the race detector is the only
+      # thing that catches a missed lock.
+      - name: test (race detector)
+        run: go test -race ./...
+
+      - name: build
+        run: go build ./...
+
+      # Build only, not pushed: proves the harness image still builds
+      # from a clean checkout.
+      - name: backend image
+        run: docker build -f docker/Dockerfile -t snix-backend:ci .
+
+      - name: proxy image
+        run: docker build -f docker/proxy.Dockerfile -t snix-proxy:ci .
+
+  smoke:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: smoke test
+        run: ./scripts/smoke.sh

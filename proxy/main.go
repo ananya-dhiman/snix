@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -65,6 +71,15 @@ func main() {
 	adminAddr := flag.String("admin", ":8091", "admin listen address for /metrics; empty disables it")
 	metricRoutes := flag.String("metric-routes", "/cheap,/expensive",
 		`routes that get their own metric label; any other path is labelled "other" (bounds cardinality)`)
+	// Shutdown. Delay + drain must fit inside whatever grace period
+	// the supervisor allows before SIGKILL: Kubernetes' default is
+	// 30s, but `docker stop` defaults to 10s (use `docker stop -t 30`).
+	shutdownDelay := flag.Duration("shutdown-delay", 5*time.Second,
+		"after SIGTERM, keep serving this long (readyz already failing) so load balancers stop sending first")
+	drainTimeout := flag.Duration("drain-timeout", 10*time.Second,
+		"after the delay, longest to wait for in-flight requests; at least the 5s request timeout")
+	probePath := flag.String("probe-path", "/", "path the active health check GETs on a dead backend")
+	probeTimeout := flag.Duration("probe-timeout", time.Second, "timeout for one active health probe")
 	flag.Parse()
 
 	reg := registry.New()
@@ -97,6 +112,11 @@ func main() {
 	hc := healthcheck.New(reg)
 	// A backend back from dead is a cold start — see Reset.
 	hc.OnRecover = info.Reset
+	hc.ProbePath = *probePath
+	hc.ProbeTimeout = *probeTimeout
+	probeCtx, stopProbes := context.WithCancel(context.Background())
+	defer stopProbes()
+	hc.Start(probeCtx)
 	h := handler.New(reg, info, hc)
 
 	// admit.New publishes MaxConn and Mode onto info and registers the
@@ -115,13 +135,19 @@ func main() {
 	l.Retry = *retry
 	l.RetryBudget = budget.New(*retryBudget, 20)
 
+	// draining flips once, on SIGTERM, and only ever to true. /readyz
+	// reads it; nothing in the request path does.
+	var draining atomic.Bool
+
+	var admin *http.Server
 	if *adminAddr != "" {
 		m := metrics.New(splitList(*metricRoutes))
 		l.Metrics = m
 		cs := []prometheus.Collector{m, metrics.NewPoolCollector(h, info, hc, m, mode != backendinfo.LimitOff)}
 		cs = append(cs, l.Collectors()...)
 		cs = append(cs, gate.Collectors()...)
-		serveAdmin(*adminAddr, cs)
+		cs = append(cs, hc.Collectors()...)
+		admin = serveAdmin(*adminAddr, cs, &draining)
 	}
 
 	fmt.Print(banner)
@@ -130,7 +156,68 @@ func main() {
 	}
 	log.Printf("limit=%s maxconn=%d queue-depth=%d queue-timeout=%v hedge=%v retry=%v",
 		*limitMode, *maxConn, *queueDepth, *queueTimeout, *hedge, *retry)
-	log.Fatal(l.Serve())
+
+	// SIGTERM is how Kubernetes, Docker and systemd all ask a process
+	// to stop. SIGINT (Ctrl-C) gets the same graceful path.
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stopSignals()
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- l.Serve() }()
+
+	select {
+	case err := <-serveErr:
+		log.Fatal(err) // failed to start, e.g. port already in use
+	case <-sigCtx.Done():
+	}
+	// Restore default signal handling: a second Ctrl-C or SIGTERM now
+	// kills at once, for a person who does not want to wait out the
+	// drain.
+	stopSignals()
+
+	shutdown(l, admin, &draining, stopProbes, *shutdownDelay, *drainTimeout)
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("serve: %v", err)
+	}
+	log.Print("shutdown: done")
+}
+
+// shutdown is the graceful stop, in the order that loses nothing:
+//
+//  1. Fail /readyz. Load balancers stop picking this instance, but
+//     only once they notice, which takes seconds: in Kubernetes the
+//     endpoint removal runs in parallel with SIGTERM, not before it.
+//  2. Stop keep-alives, so clients on pinned connections reconnect
+//     and get balanced onto another instance (see StopKeepAlives).
+//  3. Keep serving for delay. Requests still arriving are handled
+//     normally; stopping now would refuse exactly those.
+//  4. Stop accepting and drain in-flight requests, up to drainTimeout.
+//  5. Stop the health probes, then the admin server last, so /readyz
+//     and /metrics keep answering through the whole drain.
+func shutdown(l *listener.Listener, admin *http.Server, draining *atomic.Bool,
+	stopProbes context.CancelFunc, delay, drainTimeout time.Duration) {
+
+	log.Printf("shutdown: signal received; readyz failing, serving for %v more", delay)
+	draining.Store(true)
+	l.StopKeepAlives()
+	time.Sleep(delay)
+
+	log.Printf("shutdown: draining in-flight requests (up to %v)", drainTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	if err := l.Shutdown(ctx); err != nil {
+		// Requests still running at the deadline are cut off. Logged
+		// rather than hidden: it means drainTimeout is too short for
+		// the traffic, or something is hung.
+		log.Printf("shutdown: drain incomplete: %v", err)
+	}
+
+	stopProbes()
+	if admin != nil {
+		actx, acancel := context.WithTimeout(context.Background(), time.Second)
+		defer acancel()
+		admin.Shutdown(actx)
+	}
 }
 
 // poolEntry is one parsed -backends element.
@@ -175,7 +262,20 @@ func parsePool(spec string) []poolEntry {
 // Go runtime and process collectors are included on purpose. Goroutine
 // count is the cheapest leak detector there is for a proxy that spawns
 // a goroutine per hedge, and GC pauses land inside measured latency.
-func serveAdmin(addr string, cs []prometheus.Collector) {
+//
+// It also serves the two probes a supervisor polls:
+//
+//   - /healthz (liveness): "is this process able to answer at all?"
+//     Deliberately checks nothing else, never the backends. A failing
+//     liveness probe makes Kubernetes restart the pod, and if a
+//     backend outage could fail it, every snix pod would be restarted
+//     at once, turning a backend problem into a proxy outage too.
+//   - /readyz (readiness): "should traffic be sent here?" 200 unless
+//     draining. Not tied to backend health either (decided 16 Dec
+//     2026): with no healthy backends, snix answering a fast, honest
+//     503 beats every snix pod being pulled and clients getting
+//     connection errors instead.
+func serveAdmin(addr string, cs []prometheus.Collector, draining *atomic.Bool) *http.Server {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
 		collectors.NewGoCollector(),
@@ -185,10 +285,25 @@ func serveAdmin(addr string, cs []prometheus.Collector) {
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if draining.Load() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ready")
+	})
+
+	srv := &http.Server{Addr: addr, Handler: mux}
 	go func() {
-		log.Printf("admin (metrics) on %s", addr)
-		log.Fatal(http.ListenAndServe(addr, mux))
+		log.Printf("admin (metrics, healthz, readyz) on %s", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
 	}()
+	return srv
 }
 
 // splitList parses a comma-separated flag, dropping blanks.

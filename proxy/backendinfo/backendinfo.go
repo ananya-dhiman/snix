@@ -815,9 +815,9 @@ func (b *BackendInfo) backendAverage(backendID string) float64 {
 	// is Abandon()ed, which records no sample either).
 	//
 	// Nor can healthcheck rescue it: probation needs three
-	// *consecutive* errors, and even at half-open, Healthy() saying
-	// yes does not help while Decide ranks by Score and +Inf loses to
-	// any finite number.
+	// *consecutive* errors, and even after an active probe brings a
+	// backend back, Healthy() saying yes does not help while Decide
+	// ranks by Score and +Inf loses to any finite number.
 	//
 	// So the penalty expires. After coldProbeInterval with no attempt
 	// at all, it reads as "no information" again and one request gets

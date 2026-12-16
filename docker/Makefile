@@ -13,7 +13,7 @@ TARGET  ?= b5
 CPUS    ?= 0.25
 POOL    := b1=localhost:9001,b2=localhost:9002,b3=localhost:9003,b4=localhost:9004,b5=localhost:9005
 
-.PHONY: help up down build rebuild ps logs status pause unpause kill recover throttle throttle-all reset pool monitor-up monitor-down
+.PHONY: help proxy-image up down build rebuild ps logs status pause unpause kill recover throttle throttle-all reset pool monitor-up monitor-down
 
 help:
 	@echo "Pool"
@@ -23,6 +23,7 @@ help:
 	@echo "  make down           stop and remove them"
 	@echo "  make ps / status    what is running, and each one's CPU quota"
 	@echo "  make pool           print the -backends flag for the proxy"
+	@echo "  make proxy-image    build the snix proxy image (snix-proxy:dev), for containers / Kubernetes"
 	@echo ""
 	@echo "Faults (TARGET=b5 by default, CPUS=0.25)"
 	@echo "  make pause          freeze TARGET: connections stay open, nothing answers (black hole)"
@@ -45,6 +46,11 @@ help:
 # times in parallel with every copy racing to apply the same tag.
 build:
 	docker build -f Dockerfile -t snix-backend:dev ..
+
+# The proxy's own image, for running snix in a container (P5). Not
+# used by the benchmarks, which run the proxy natively on the host.
+proxy-image:
+	docker build -f proxy.Dockerfile -t snix-proxy:dev ..
 
 # Use this after editing backends/, not `make build`.
 #

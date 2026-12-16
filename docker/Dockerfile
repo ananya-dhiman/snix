@@ -8,10 +8,10 @@
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 
-# go.mod first so dependency resolution is cached separately from
-# source edits. There are no third-party deps today, but the layer
-# costs nothing and stops that from becoming a surprise later.
-COPY go.mod ./
+# go.mod and go.sum first so dependency downloads are cached separately
+# from source edits. go.sum is what makes the download verifiable: without
+# it, go fetches whatever the proxy serves and checks it against nothing.
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY backends/ ./backends/

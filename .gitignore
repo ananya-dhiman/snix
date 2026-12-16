@@ -1,0 +1,4 @@
+# Compiled binaries from `go build` run inside a package directory.
+/proxy/proxy
+/backends/backends
+/loadgen/loadgen
