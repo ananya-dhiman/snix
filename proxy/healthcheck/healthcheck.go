@@ -175,6 +175,13 @@ func (c *Check) observe(backendID string, err error) (recovered bool) {
 
 	s, ok := c.backends[backendID]
 	if !ok {
+		// A result for a backend discovery has already deleted: a
+		// request that picked it in the instant before it was drained.
+		// Creating state for it would leave a ghost the probe loop
+		// tries forever.
+		if _, known := c.reg.Get(backendID); !known {
+			return false
+		}
 		s = &backendState{}
 		c.backends[backendID] = s
 	}
@@ -225,6 +232,14 @@ func (c *Check) observe(backendID string, err error) (recovered bool) {
 		// keep pushing its probe back.
 	}
 	return recovered
+}
+
+// Remove forgets backendID's health state. Called by discovery when a
+// backend leaves the pool.
+func (c *Check) Remove(backendID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.backends, backendID)
 }
 
 // Start runs the active-probe loop until ctx is done. Call once, after
@@ -291,7 +306,10 @@ func (c *Check) finishProbe(backendID string, healthy bool) (recovered bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	s := c.backends[backendID]
+	s, ok := c.backends[backendID]
+	if !ok {
+		return false // removed by discovery while the probe was out
+	}
 	s.probing = false
 	if s.state != stateDead {
 		return false // nothing else moves a dead backend today; defensive

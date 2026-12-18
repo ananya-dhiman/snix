@@ -493,6 +493,33 @@ func (b *BackendInfo) Reset(backendID string) {
 	delete(b.routeLatency, backendID)
 }
 
+// Remove forgets everything about backendID, but only if nothing is
+// in flight to it, and reports whether it did. Discovery calls it for
+// a backend DNS no longer lists, after the registry has stopped
+// routing to it.
+//
+// Check and delete are one hold of b.mu, for the same reason Acquire
+// is: checked separately, a request could take a slot in between and
+// its release would then decrement a deleted counter, recreating it
+// at -1, a backend that reads emptier than it is forever.
+//
+// A removed backend is gone for good: in Kubernetes a replacement pod
+// gets a new IP, so it arrives as a new ID with no history, the same
+// cold start as a backend seen for the first time.
+func (b *BackendInfo) Remove(backendID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.outstanding[backendID] != 0 {
+		return false
+	}
+	delete(b.outstanding, backendID)
+	delete(b.routeLatency, backendID)
+	delete(b.attempts, backendID)
+	delete(b.lastAttempt, backendID)
+	delete(b.limits, backendID)
+	return true
+}
+
 // Score returns the ranking number for backendID on this route —
 // lower is better. Handler picks whichever healthy backend has the
 // lowest Score for the incoming request's route.

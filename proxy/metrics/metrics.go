@@ -115,6 +115,17 @@ func (m *Metrics) ObserveRequest(path string, code int, d time.Duration) {
 	m.request.WithLabelValues(m.Route(path), strconv.Itoa(code)).Observe(d.Seconds())
 }
 
+// RemoveBackend drops backendID's attempt-latency series. Without it
+// every pod that ever existed keeps a series until snix restarts, and
+// the dashboard fills with dead IPs. The pool gauges need no cleanup:
+// PoolCollector builds them from the live pool at each scrape.
+func (m *Metrics) RemoveBackend(backendID string) {
+	if m == nil {
+		return
+	}
+	m.attempt.DeletePartialMatch(prometheus.Labels{"backend": backendID})
+}
+
 // ObserveAttempt records one attempt that was settled with record():
 // ok means it counted as a success (not a transport error, not a
 // 502/503/504).

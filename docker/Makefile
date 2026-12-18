@@ -13,7 +13,7 @@ TARGET  ?= b5
 CPUS    ?= 0.25
 POOL    := b1=localhost:9001,b2=localhost:9002,b3=localhost:9003,b4=localhost:9004,b5=localhost:9005
 
-.PHONY: help proxy-image up down build rebuild ps logs status pause unpause kill recover throttle throttle-all reset pool monitor-up monitor-down
+.PHONY: help proxy-image up down build rebuild ps logs status pause unpause kill recover throttle throttle-all reset pool monitor-up monitor-down disc-up disc-scale disc-down disc-logs
 
 help:
 	@echo "Pool"
@@ -33,6 +33,12 @@ help:
 	@echo "  make throttle       cut TARGET to CPUS cores (noisy neighbour)"
 	@echo "  make throttle-all   cut every backend to CPUS (correlated slowness)"
 	@echo "  make reset          unpause, restart and un-throttle everything"
+	@echo ""
+	@echo "Discovery (P4: snix in a container, finding a scaled pool by DNS)"
+	@echo "  make disc-up        rebuild both images, start a pool of 3 + snix on :8090/:8091"
+	@echo "  make disc-scale N=6 resize the pool while traffic runs"
+	@echo "  make disc-logs      follow snix's log (discovery lines show + / - / removed)"
+	@echo "  make disc-down      stop it"
 	@echo ""
 	@echo "Monitoring (independent of the pool: survives make reset/rebuild)"
 	@echo "  make monitor-up     Prometheus on :9090, Grafana on :3000 (dashboard: snix)"
@@ -164,3 +170,28 @@ monitor-up:
 
 monitor-down:
 	$(MONITOR) down
+
+# Discovery harness. Separate project (snix-disc) and file, so the
+# benchmark pool above is untouched. Both images are rebuilt with the
+# same rmi-first dance as `rebuild`, for the same Docker 29 reason.
+DISC := docker compose -f discovery.yml
+
+disc-up:
+	$(DISC) down
+	-docker rmi -f snix-proxy:dev snix-backend:dev 2>/dev/null
+	docker build -f Dockerfile -t snix-backend:dev ..
+	docker build -f proxy.Dockerfile -t snix-proxy:dev ..
+	$(DISC) up -d --wait pool
+	$(DISC) up -d snix
+	@echo "snix on :8090 (admin :8091), pool of 3. Try: make disc-scale N=6"
+
+# --no-recreate: only add or remove replicas, never restart the ones
+# already serving, or every resize would look like a mass failure.
+disc-scale:
+	$(DISC) up -d --no-recreate --scale pool=$(N) pool
+
+disc-logs:
+	$(DISC) logs -f snix
+
+disc-down:
+	$(DISC) down

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,6 +22,7 @@ import (
 	"snix/proxy/admit"
 	"snix/proxy/backendinfo"
 	"snix/proxy/budget"
+	"snix/proxy/discovery"
 	"snix/proxy/handler"
 	"snix/proxy/healthcheck"
 	"snix/proxy/limit"
@@ -80,14 +82,38 @@ func main() {
 		"after the delay, longest to wait for in-flight requests; at least the 5s request timeout")
 	probePath := flag.String("probe-path", "/", "path the active health check GETs on a dead backend")
 	probeTimeout := flag.Duration("probe-timeout", time.Second, "timeout for one active health probe")
+	discover := flag.String("discover", "",
+		`find backends by DNS instead of -backends: "name:port", re-resolved every -discover-interval (a headless Service or a scaled compose service)`)
+	discoverInterval := flag.Duration("discover-interval", 5*time.Second,
+		"how often -discover re-resolves; Kubernetes DNS answers carry a 5s TTL, so faster gains nothing")
 	flag.Parse()
 
-	reg := registry.New()
-	for _, b := range parsePool(*backends) {
-		reg.Add(b.id, b.addr)
+	backendsSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "backends" {
+			backendsSet = true
+		}
+	})
+	var discHost, discPort string
+	if *discover != "" {
+		if backendsSet {
+			log.Fatal("-backends and -discover are alternatives: pass one")
+		}
+		var err error
+		discHost, discPort, err = net.SplitHostPort(*discover)
+		if err != nil || discHost == "" || discPort == "" {
+			log.Fatalf("-discover wants name:port, got %q", *discover)
+		}
 	}
-	if len(reg.All()) == 0 {
-		log.Fatal("-backends is empty: nowhere to send traffic")
+
+	reg := registry.New()
+	if *discover == "" {
+		for _, b := range parsePool(*backends) {
+			reg.Add(b.id, b.addr)
+		}
+		if len(reg.All()) == 0 {
+			log.Fatal("-backends is empty: nowhere to send traffic")
+		}
 	}
 
 	modes := map[string]backendinfo.LimitMode{
@@ -148,6 +174,32 @@ func main() {
 		cs = append(cs, gate.Collectors()...)
 		cs = append(cs, hc.Collectors()...)
 		admin = serveAdmin(*adminAddr, cs, &draining)
+	}
+
+	// Discovery starts after everything that keeps per-backend state
+	// exists, so a removal can clean all of it up. An empty first
+	// answer is not fatal, unlike an empty -backends: in Kubernetes
+	// snix may well start before any backend pod is ready, and
+	// answering 503 until one is beats crash-looping.
+	if *discover != "" {
+		d := &discovery.DNS{
+			Host:     discHost,
+			Port:     discPort,
+			Interval: *discoverInterval,
+			Reg:      reg,
+			Remove: func(id string) bool {
+				if !info.Remove(id) {
+					return false // still in flight
+				}
+				hc.Remove(id)
+				l.Metrics.RemoveBackend(id)
+				return true
+			},
+		}
+		d.Run(probeCtx)
+		if len(reg.All()) == 0 {
+			log.Printf("discovery: %s has no addresses yet; answering 503 until it does", discHost)
+		}
 	}
 
 	fmt.Print(banner)

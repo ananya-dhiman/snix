@@ -1,0 +1,47 @@
+# Discovery harness (P4): snix finds its backends by DNS.
+#
+# Separate from compose.yml on purpose. That file is the benchmark
+# pool, five named backends at fixed host ports with the proxy on the
+# host; every recorded number was measured against it and it stays
+# unchanged.
+#
+# Here, `pool` is one service with N replicas and no names or host
+# ports. Docker's embedded DNS answers the name "pool" with every
+# replica's IP, which is the same shape as a Kubernetes headless
+# Service, so snix runs exactly as it would in a cluster:
+# -discover pool:8080, no list of addresses anywhere.
+#
+# snix has to run *inside* this network, because Docker's DNS only
+# answers containers on it. Its ports are published on the usual 8090
+# (traffic) and 8091 (admin), so the host loadgen and the monitoring
+# stack work unchanged. Stop any proxy running on the host first.
+#
+#   make disc-up            pool of 3 + snix
+#   make disc-scale N=6     grow or shrink the pool while traffic runs
+#   make disc-down
+
+name: snix-disc
+
+services:
+  pool:
+    image: snix-backend:dev
+    restart: "no"
+    cpus: 1.0
+    deploy:
+      replicas: 3
+    command: ["-name=pool", "-port=8080", "-route-cost=/cheap=5,/expensive=50", "-jitter-ms=3", "-workers=32", "-cpu-frac=0.2"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "2", "http://localhost:8080/cheap"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 2s
+
+  snix:
+    image: snix-proxy:dev
+    restart: "no"
+    ports: ["8090:8090", "8091:8091"]
+    command: ["-discover", "pool:8080", "-limit", "adaptive"]
+    # 30s, not Docker's default 10s: snix's shutdown is a 5s delay plus
+    # up to 10s of drain (see README, "Running in a container").
+    stop_grace_period: 30s
