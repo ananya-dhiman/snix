@@ -51,5 +51,5 @@ services:
     ports: ["8090:8090", "8091:8091"]
     command: ["-discover", "pool:8080", "-limit", "adaptive"]
     # 30s, not Docker's default 10s: snix's shutdown is a 5s delay plus
-    # up to 10s of drain (see README, "Running in a container").
+    # up to 10s of drain (-shutdown-delay, -drain-timeout).
     stop_grace_period: 30s
