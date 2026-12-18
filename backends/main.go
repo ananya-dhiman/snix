@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -63,6 +68,23 @@ var (
 	// well above the floor, while the CPU part makes it scale with
 	// the container's share.
 	cpuFrac = flag.Float64("cpu-frac", 0, "fraction of each request's time spent on real CPU work rather than sleeping (0 = all sleep, so --cpus does nothing)")
+
+	// shutdownDelay is how long the backend keeps serving after
+	// SIGTERM before it stops accepting: the window in which whoever
+	// routes to it (snix's DNS poll, kube-proxy, an ingress) notices it
+	// is leaving. Same idea as snix's own -shutdown-delay, from the
+	// other side; in Kubernetes it is usually a preStop sleep.
+	//
+	// 0 by default, deliberately: a backend that exits the instant it
+	// is told to is common in practice, and it is the case that shows
+	// snix's passive health and retries covering for it. Measured 18
+	// Dec 2026, scale 6 -> 3 at 400 req/s: 13 x 502 with 0.
+	//
+	// Only useful where the platform stops advertising the backend at
+	// SIGTERM, as Kubernetes does. Docker's DNS lists a container until
+	// it exits, so under Compose the delay changes nothing (see
+	// docker/discovery.yml).
+	shutdownDelay = flag.Duration("shutdown-delay", 0, "keep serving this long after SIGTERM before draining (0 = exit at once)")
 )
 
 // parseRouteCost reads "/cheap=5,/expensive=50" into a path -> ms map.
@@ -219,6 +241,35 @@ func main() {
 		log.Printf("%s %s %d %.1fms", *name, r.URL.Path, status, delay)
 	})
 
+	srv := &http.Server{Addr: fmt.Sprintf(":%d", *port)}
 	log.Printf("%s listening on :%d", *name, *port)
-	log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", *port), nil))
+
+	if *shutdownDelay == 0 {
+		// The old behaviour, unchanged: SIGTERM kills at once.
+		log.Fatal(srv.ListenAndServe())
+	}
+
+	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	go func() {
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	<-sig.Done()
+	stop()
+
+	// Keep serving, but on Connection: close, so a client holding a
+	// pooled keep-alive connection is pushed to reconnect — and by the
+	// time it does, it has hopefully stopped picking this backend.
+	log.Printf("%s SIGTERM: serving %v more, keep-alives off", *name, *shutdownDelay)
+	srv.SetKeepAlivesEnabled(false)
+	time.Sleep(*shutdownDelay)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("%s drain incomplete: %v", *name, err)
+	}
+	log.Printf("%s stopped", *name)
 }

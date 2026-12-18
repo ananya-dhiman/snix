@@ -232,7 +232,7 @@
           },
           "refId": "A",
           "expr": "snix_backend_limit",
-          "legendFormat": "{{backend}} limit"
+          "legendFormat": "{{backend}} limit {{replica}}"
         },
         {
           "datasource": {
@@ -241,7 +241,7 @@
           },
           "refId": "B",
           "expr": "snix_backend_in_flight",
-          "legendFormat": "{{backend}} in-flight"
+          "legendFormat": "{{backend}} in-flight {{replica}}"
         }
       ],
       "fieldConfig": {
@@ -308,7 +308,7 @@
           },
           "refId": "A",
           "expr": "snix_backend_gradient",
-          "legendFormat": "{{backend}}"
+          "legendFormat": "{{backend}} {{replica}}"
         }
       ],
       "fieldConfig": {
@@ -358,7 +358,7 @@
           },
           "refId": "A",
           "expr": "snix_queue_waiting",
-          "legendFormat": "waiting"
+          "legendFormat": "waiting {{replica}}"
         }
       ],
       "fieldConfig": {
@@ -404,7 +404,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "healthy \u2192 probation after 3 errors in a row \u2192 dead if under 80% of the next 20 succeed \u2192 half-open after a 10s cooldown, when one real request is let through as the test.",
+      "description": "healthy → probation after 3 errors in a row → dead if under 80% of the next 20 succeed → half-open after a 10s cooldown, when one real request is let through as the test.",
       "gridPos": {
         "x": 0,
         "y": 19,
@@ -418,8 +418,8 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "legendFormat": "{{backend}}",
-          "expr": "sum by (backend) (snix_backend_state{state=\"probation\"}) + 2 * sum by (backend) (snix_backend_state{state=\"dead\"}) + 3 * sum by (backend) (snix_backend_state{state=\"half_open\"})"
+          "legendFormat": "{{backend}} {{replica}}",
+          "expr": "sum by (backend, replica) (snix_backend_state{state=\"probation\"}) + 2 * sum by (backend, replica) (snix_backend_state{state=\"dead\"}) + 3 * sum by (backend, replica) (snix_backend_state{state=\"half_open\"})"
         }
       ],
       "fieldConfig": {
@@ -621,7 +621,7 @@
           },
           "refId": "A",
           "expr": "snix_backend_expected_latency_seconds",
-          "legendFormat": "{{backend}} {{route}}"
+          "legendFormat": "{{backend}} {{route}} {{replica}}"
         }
       ],
       "fieldConfig": {
@@ -656,9 +656,9 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
+        "x": 18,
         "y": 28,
-        "w": 12,
+        "w": 6,
         "h": 8
       },
       "targets": [
@@ -669,7 +669,55 @@
           },
           "refId": "A",
           "expr": "go_goroutines",
-          "legendFormat": "goroutines"
+          "legendFormat": "goroutines {{replica}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Backends in the pool",
+      "description": "How many backends each snix replica is routing to. Moves when discovery adds or drains one.",
+      "id": 14,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 6,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "count by (replica) (snix_backend_in_flight)",
+          "legendFormat": "backends {{replica}}"
         }
       ],
       "fieldConfig": {

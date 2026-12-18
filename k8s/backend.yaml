@@ -1,0 +1,71 @@
+# The backend pool: the same simulator and flags as docker/compose.yml,
+# so capacity per pod matches the Docker numbers (decision D6: 1 CPU
+# limit = compose's cpus: 1.0).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: snix
+spec:
+  replicas: 3
+  # Wait this long after each new pod is ready before replacing the
+  # next. Without it a whole rollout takes ~3s, which fits between two of
+  # snix's 5s DNS polls: snix then swaps its entire pool at once, every
+  # adaptive limit restarts at its floor together, and requests queue.
+  # E2, 18 Dec 2026, 400 req/s: 10 x 503 in one run of three without it,
+  # 0 in 78,038 requests with it.
+  minReadySeconds: 10
+  selector:
+    matchLabels: { app: backend }
+  template:
+    metadata:
+      labels: { app: backend }
+    spec:
+      # The time Kubernetes waits between SIGTERM and SIGKILL. Has to
+      # cover the backend's -shutdown-delay plus its drain.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: backend
+          image: snix-backend:dev
+          # Never pull: the image only exists locally and is copied in
+          # with `kind load` (decision D2), not fetched from a registry.
+          imagePullPolicy: Never
+          args:
+            - -name=backend
+            - -port=8080
+            - -route-cost=/cheap=5,/expensive=50
+            - -jitter-ms=3
+            - -workers=32
+            - -cpu-frac=0.2
+            # Keep serving this long after SIGTERM. It has to outlast
+            # snix's -discover-interval (5s), or snix still routes to a
+            # pod that has gone. E1, 18 Dec 2026, scale 6 -> 3 at
+            # 400 req/s, 3 runs each: 0s lost 32, 22 and 8 requests to
+            # 502; 6s lost none.
+            - -shutdown-delay=6s
+          ports:
+            - { name: http, containerPort: 8080 }
+          # Readiness gates the pod's entry into the headless Service's
+          # DNS answer, so snix never discovers a pod still starting up.
+          readinessProbe:
+            httpGet: { path: /cheap, port: http }
+            periodSeconds: 2
+            failureThreshold: 2
+          resources:
+            requests: { cpu: 250m, memory: 32Mi }
+            limits: { cpu: "1", memory: 128Mi }
+---
+# Headless (clusterIP: None): DNS answers "backend" with every ready
+# pod's IP instead of one virtual IP, so snix sees and balances the pods
+# itself (P4). A normal ClusterIP Service would hide them behind
+# kube-proxy, which pins each keep-alive connection to one pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: snix
+spec:
+  clusterIP: None
+  selector: { app: backend }
+  ports:
+    - { name: http, port: 8080, targetPort: http }

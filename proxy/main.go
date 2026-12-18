@@ -85,7 +85,7 @@ func main() {
 	discover := flag.String("discover", "",
 		`find backends by DNS instead of -backends: "name:port", re-resolved every -discover-interval (a headless Service or a scaled compose service)`)
 	discoverInterval := flag.Duration("discover-interval", 5*time.Second,
-		"how often -discover re-resolves; Kubernetes DNS answers carry a 5s TTL, so faster gains nothing")
+		"how often -discover re-resolves; a backend must keep serving at least this long after SIGTERM for scale-down to lose nothing")
 	flag.Parse()
 
 	backendsSet := false

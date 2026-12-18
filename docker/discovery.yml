@@ -29,6 +29,14 @@ services:
     cpus: 1.0
     deploy:
       replicas: 3
+    # No -shutdown-delay here, on purpose. Docker's DNS keeps listing a
+    # stopping container until it *exits* (measured 18 Dec 2026: SIGTERM
+    # at :25, still in DNS through :30, gone at :31 when it died), so a
+    # backend that keeps serving after SIGTERM changes nothing: snix
+    # sees it in DNS right up to its death either way. Kubernetes drops
+    # a pod from the endpoints when termination *starts*, which is the
+    # only reason a preStop delay works there. Scale-down without
+    # errors is therefore a P5 (kind) test, not a Docker one.
     command: ["-name=pool", "-port=8080", "-route-cost=/cheap=5,/expensive=50", "-jitter-ms=3", "-workers=32", "-cpu-frac=0.2"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-m", "2", "http://localhost:8080/cheap"]

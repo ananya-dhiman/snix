@@ -29,6 +29,8 @@
 - [Edge cases](#edge-cases)
 - [Observability](#observability)
 - [Running in a container](#running-in-a-container)
+- [Finding backends by DNS](#finding-backends-by-dns)
+- [Running on Kubernetes](#running-on-kubernetes)
 - [Running it](#running-it)
 
 ## How it works
@@ -221,6 +223,142 @@ On SIGTERM (or Ctrl-C), snix shuts down without dropping requests:
 
 Delay + drain must fit inside the supervisor's grace period. Kubernetes allows 30s by default,
 but `docker stop` allows only 10s, so use `docker stop -t 30`. A second signal exits immediately.
+
+## Finding backends by DNS
+
+`-backends` is a fixed list, read once at startup. That breaks wherever backends come and go:
+a restarted pod comes back on a new IP, and new replicas are never seen. `-discover name:port`
+replaces the list with a DNS name that is re-resolved every `-discover-interval` (5s). It works
+with any name that resolves to one address per instance: a Kubernetes headless Service, or a
+scaled Docker Compose service. snix needs no Kubernetes API access, only a resolver.
+
+Each poll compares the answer with the pool:
+
+| DNS says | snix does |
+|---|---|
+| a new address | Adds it as a cold start. The adaptive limit begins at its floor, so a new backend ramps up instead of being flooded. |
+| an address is gone | Drains it: no new requests, in-flight ones finish. Its state (latency, limit, health, metric series) is deleted once nothing is in flight, never in the same poll. |
+| a gone address is back while still draining | Puts it back in rotation with its state kept, because it's the same process. |
+| an error, or no addresses | Nothing. A DNS hiccup must not empty the pool. |
+
+A backend is identified by `ip:port`, so a replacement pod is a new backend with no inherited
+history. Being listed by DNS gets a backend into the pool; snix's own health check still decides
+whether it gets traffic.
+
+Try it: `cd docker && make disc-up`, then `make disc-scale N=6` while the loadgen runs
+(`docker/discovery.yml`; snix runs in the compose network because Docker's DNS only answers
+there).
+
+| Under 400 req/s | Errors | p99 |
+|---|---|---|
+| Scale 3 → 6 | 0 | 54ms |
+| Scale 6 → 3 | 13 × 502 (of 11,956), max 4s | 55ms |
+
+Scale-down errors come from a race that discovery can't close. A stopped backend refuses
+connections at once, and snix only notices at its next poll; passive health checks and retries
+cover the gap. The fix is on the backend's side: keep serving briefly after SIGTERM
+(`backends -shutdown-delay`, a preStop sleep in Kubernetes). **Under Docker even that doesn't
+help:** Docker's DNS keeps listing a stopping container until it exits, while Kubernetes drops a
+pod as soon as termination starts. On Kubernetes the delay works:
+
+| Scale 6 → 3 on Kubernetes, 400 req/s, 3 runs each | 502s per run (of ~14,000) | Slowest request |
+|---|---|---|
+| Backend exits at once on SIGTERM | 32, 22, 8 | 2.05s |
+| Backend serves 6s more | 0, 0, 0 | 74ms |
+
+The delay has to be longer than `-discover-interval`, because snix may have polled just before the
+pod started terminating.
+
+A rolling update needs one more setting. Left alone it replaces every pod in about 3s, so snix can
+find its whole pool swapped for cold backends in a single poll:
+
+| Rolling update at 400 req/s, 3 runs each | 502s per run | 503s per run |
+|---|---|---|
+| Backend exits at once | 42, 38, 36 | 950, 17, 355 |
+| Serves 6s more | 0, 0, 0 | 0, 10, 0 |
+| Serves 6s more, `minReadySeconds: 10` | 0, 0, 0 | 0, 0, 0 |
+
+With `minReadySeconds` only one backend is cold at a time. The rollout takes about 33s.
+
+## Running on Kubernetes
+
+![snix on Kubernetes: the request path, what snix learns, and monitoring](docs/architecture.png)
+
+(Editable source: `docs/architecture.drawio`.)
+
+`k8s/` runs the whole system on a one-node [kind](https://kind.sigs.k8s.io) cluster. It needs
+`kind` and `kubectl`; the images are built locally and copied in, so there is no registry.
+
+```
+cd k8s
+make up           # cluster, images, 3 backends + 1 snix
+make monitoring   # Prometheus on :9090, Grafana on :3000
+make down         # delete everything
+```
+
+snix answers on `localhost:8090`, so the loadgen works unchanged. The Docker monitoring stack and
+the discovery harness use the same host ports, so stop them first.
+
+- snix finds its backends through a **headless Service**, so it balances each request itself
+  instead of leaving it to kube-proxy.
+- Prometheus finds **every snix pod** through the Kubernetes API rather than scraping the snix
+  Service, which would hit a random replica each time. Each series carries a `replica` label.
+- Grafana uses the same dashboard file as the Docker setup (`docker/monitoring/grafana`).
+- The pods run on one laptop, so this tests pod churn, not a machine dying.
+
+### snix vs kube-proxy
+
+The same 4 backend pods, reached through an ordinary ClusterIP Service or through snix, with one
+pod's CPU cut while it runs. 300 req/s from inside the cluster, 3 runs each, alternating:
+
+| Slow pod's CPU | kube-proxy p99, per run | snix p99, per run | Traffic to the slow pod (kube-proxy / snix) |
+|---|---|---|---|
+| 1 CPU (none slow) | 54, 55, 55ms | 55, 55, 55ms | no pod is slow |
+| 200m | 126, 55, 182ms | 56, 56, 57ms | 21, 8, 20% / 6, 4, 5% |
+| 150m | 195, 128, 267ms | 56, 57, 58ms | 16, 14, 18% / 5, 4, 4% |
+
+- With nothing wrong, snix adds about 1ms to p50 and nothing measurable to p99.
+- kube-proxy picks a pod at random when a connection opens, so its result depends on luck: in one
+  200m run few connections landed on the slow pod and it matched snix.
+- The first 10s of each run are discarded, so these are steady-state numbers, not how fast snix
+  reacts. Every request in every run got a 200 either way; the difference is latency only.
+
+Repeat it: `cd k8s && make e3 CPU=150m RUNS=3`.
+
+### Several snix replicas
+
+Replicas share nothing: each has its own latency estimates, limits, queue, budgets and health view.
+3 runs each (`k8s/e4.py`), middle value shown.
+
+**Do their limits add up?** 2,000 req/s against 3 backends, about 1.5x what they can serve:
+
+| snix replicas | 2xx/s | p99 | Limit per backend, all replicas summed | Peak requests at one backend |
+|---|---|---|---|---|
+| 1 | 1,296 | 249ms | 6.6 | 8 |
+| 2 | 1,334 | 250ms | 7.3 | 8 |
+| 4 | 1,403 | 250ms | 8.5 | 10 |
+
+- Barely: 4 replicas allowed 1.3x what one does, not 4x. Each sees the queueing the others cause
+  and lowers its own limit.
+- That stops at the floor. `-limit-min` is 2 per replica, so 4 replicas cannot go below 8 per
+  backend, and 8.5 is nearly there. By that arithmetic 10 replicas would force at least 20 (not
+  tested). Lower `-limit-min` before running many replicas over small backends.
+- At 300 req/s, p99 was 55-56ms at every replica count.
+
+**Do they disagree?** 300 req/s for 60s, with a 4th backend answering 503 half the time:
+
+| snix replicas | 503s sent to clients, per run (of ~18,000) | Time the replicas disagreed on whether it was dead |
+|---|---|---|
+| 1 | 66, 23, 52 | n/a |
+| 2 | 88, 103, 49 | 56, 51, 36% |
+| 4 | 150, 116, 152 | 96, 90, 100% |
+
+- Every replica has to learn that the backend is bad from its own traffic, so 4 replicas passed on
+  about 3x the errors of one. (snix relays a backend's 503 by design instead of retrying it.)
+- This is close to a worst case. The backend passes half its recovery probes, so it keeps coming
+  back, and it has no readiness probe. With one, Kubernetes can remove a bad pod for all replicas.
+
+Repeat it: `cd k8s && make e4 PART=limits` (about 18 minutes) or `PART=health` (about 13).
 
 ## Running it
 

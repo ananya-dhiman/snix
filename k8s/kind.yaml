@@ -1,0 +1,33 @@
+# One-node kind cluster for snix (P5, decision D1: one node; memory is
+# tight and pod-level behaviour is identical on one node).
+#
+# Port mappings have to exist when the cluster is created; kind cannot
+# add them later. Each maps a host port to a NodePort, so the host
+# loadgen, browser and existing commands keep using the usual ports:
+#
+#   host 8090 -> 30090  snix traffic
+#   host 8091 -> 30091  snix admin (/metrics /healthz /readyz)
+#   host 9090 -> 30909  Prometheus (P5b)
+#   host 3000 -> 30300  Grafana    (P5b)
+#
+# So the Docker monitoring stack and the discovery harness must be down
+# while this cluster is up: they use the same host ports.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: snix
+# kube-proxy stays in its default iptables mode: it is the standard
+# kube-proxy that E3 compares snix against.
+#
+# If Services do not work (CoreDNS stuck 0/1, NodePort unreachable,
+# kube-proxy logging "missing kernel module?"), check `uname -r` against
+# `ls /lib/modules`. Measured 18 Dec 2026: after a pacman kernel upgrade
+# without a reboot, the running kernel's modules were gone, so neither
+# xt_comment (iptables mode) nor nft_ct (nftables mode) could load.
+# Reboot fixes it.
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - { containerPort: 30090, hostPort: 8090 }
+      - { containerPort: 30091, hostPort: 8091 }
+      - { containerPort: 30909, hostPort: 9090 }
+      - { containerPort: 30300, hostPort: 3000 }

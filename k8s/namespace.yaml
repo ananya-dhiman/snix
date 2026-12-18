@@ -1,0 +1,6 @@
+# Everything snix runs in one namespace, so `kubectl delete ns snix`
+# clears the experiment without touching the cluster's own pods.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: snix

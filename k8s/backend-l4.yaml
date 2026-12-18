@@ -1,0 +1,12 @@
+# E3's comparison: an ordinary ClusterIP Service over the same backend
+# pods snix uses. kube-proxy picks a pod at random when a connection
+# opens, and every request on that connection then goes to that pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-l4
+  namespace: snix
+spec:
+  selector: { app: backend }
+  ports:
+    - { name: http, port: 8080, targetPort: http }

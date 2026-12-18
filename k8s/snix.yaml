@@ -1,0 +1,72 @@
+# snix itself. One replica; e4.py raises it to 2 and 4. Replicas share
+# nothing, so each adds its own -limit-min (2) to the least a backend can
+# be sent, and learns about bad backends on its own (E4, 18 Dec 2026).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: snix
+  namespace: snix
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: snix }
+  template:
+    metadata:
+      labels: { app: snix }
+    spec:
+      # snix's own shutdown is a 5s delay plus up to 10s of drain (P3).
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: snix
+          image: snix-proxy:dev
+          imagePullPolicy: Never
+          args:
+            # Full name, not just "backend": Go's resolver would find it
+            # through the search path too, but only after trying the
+            # cluster's search domains, and the full name says exactly
+            # which Service this is.
+            - -discover=backend.snix.svc.cluster.local:8080
+            - -limit=adaptive
+          ports:
+            - { name: http, containerPort: 8090 }
+            - { name: admin, containerPort: 8091 }
+          # Liveness: is the process able to answer at all? A failure
+          # restarts the container. Never tied to backends (P3).
+          livenessProbe:
+            httpGet: { path: /healthz, port: admin }
+            periodSeconds: 5
+            failureThreshold: 3
+          # Readiness: send traffic here? Fails while draining, which
+          # takes the pod out of the snix Service before it stops.
+          readinessProbe:
+            httpGet: { path: /readyz, port: admin }
+            periodSeconds: 2
+            failureThreshold: 1
+          # A CPU request but no CPU limit: a limit throttles the proxy
+          # in 100ms slices, which shows up as latency spikes that are
+          # the platform's, not snix's (decision D6).
+          resources:
+            requests: { cpu: 500m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            runAsNonRoot: true
+            # distroless names its user "nonroot"; the kubelet can only
+            # verify runAsNonRoot against a number, which is 65532.
+            runAsUser: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+---
+# How traffic from outside the cluster reaches snix: a NodePort, mapped
+# to host port 8090/8091 by kind.yaml (decision D4).
+apiVersion: v1
+kind: Service
+metadata:
+  name: snix
+  namespace: snix
+spec:
+  type: NodePort
+  selector: { app: snix }
+  ports:
+    - { name: http, port: 8090, targetPort: http, nodePort: 30090 }
+    - { name: admin, port: 8091, targetPort: admin, nodePort: 30091 }
