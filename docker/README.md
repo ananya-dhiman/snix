@@ -27,7 +27,7 @@ Measured at 900 req/s:
 
 | Fault | Command | Result |
 |---|---|---|
-| Frozen: socket open, no answer | `make pause`, `make unpause` | dead in ~1s, 0 errors in 107,779 requests, back 1s after unpause |
+| Frozen: socket open, no answer | `make pause`, `make unpause` | dead in ~1s, 0 errors in 107,779 requests, back 1-8s after unpause |
 | Killed: connections refused | `make kill`, `make recover` | dead in ~1s, 1 × 502 in 49,783 requests, limit back to normal ~15s after it returns |
 | One backend slowed | `make throttle CPUS=0.15` | its limit drops to the floor, the other four take over, nothing shed |
 | Whole pool slowed | `make throttle-all CPUS=0.3` | 642 req/s served, 28% shed, p99 251ms |

@@ -32,7 +32,7 @@ Everything ran on one laptop against simulated backends.
 | Scenario | Baseline | snix |
 |---|---|---|
 | Overload: 2,000 req/s on ~1,400 capacity | no limit: 163 req/s served, p99 4.94s | **1,375 req/s served, p99 252ms** |
-| Random stalls: 5% of requests take 400ms | no hedging: p99 413ms | **p99 78ms**, 4.6% extra load |
+| Random stalls: 5% of requests take 400ms | no hedging: 649 req/s, p99 413ms | **1,181 req/s, p99 124ms** (106-350ms over 3 runs), 4.3% extra load |
 | Backends that differ by route | one latency per backend: 1,439 req/s | **1,740 req/s** (+21%) |
 | One CPU-starved pod of 4, on Kubernetes | kube-proxy: p99 195ms | **p99 57ms** |
 
@@ -57,6 +57,38 @@ Everything ran on one laptop against simulated backends.
 The first two need the backend to keep serving for 6s after SIGTERM, and the rolling update also
 needs `minReadySeconds: 10`. Both are set in [`k8s/backend.yaml`](k8s/backend.yaml).
 
+## Results in Grafana
+
+Dashed orange lines mark where a fault starts and ends.
+
+**1. Overload.** 2,000 req/s on a pool that can serve about 1,400. Without a limit, p99 sits at the 5s
+timeout and successful requests keep collapsing. With the adaptive limit, p99 stays near 250ms.
+
+![p99 latency and successful requests, no limit then adaptive limit](docs/grafana/1-overload.png)
+
+**2. Random stalls.** Hedging cuts p99 and stays under its 5% budget. The spikes are stalls that
+went unhedged, because the budget was empty or a backend was on probation.
+
+![p99 latency with hedging off then on, and the share of requests hedged](docs/grafana/2-stalls.png)
+
+**3. One backend loses most of its CPU.** Traffic moves off b5 within seconds and returns once it
+recovers. Client p99 doesn't move.
+
+![Requests per second to each backend, and client p99](docs/grafana/3-throttle.png)
+
+**4. One backend freezes.** b5 goes on probation (yellow), then dead (red). snix probes it (orange)
+until it answers. Clients see no errors.
+
+![Backend health states, and responses per second](docs/grafana/4-freeze.png)
+
+**5. Rolling update on Kubernetes.** All three pods are replaced one at a time at 400 req/s, with no
+errors.
+
+![Backend pods joining and leaving the pool, and responses per second](docs/grafana/5-rollout.png)
+
+Grafana estimates p99 from histogram buckets, so it reads a little higher than the tables, which use
+exact values from the load generator.
+
 ## Edge cases
 
 | Case | How snix handles it |
@@ -67,7 +99,7 @@ needs `minReadySeconds: 10`. Both are set in [`k8s/backend.yaml`](k8s/backend.ya
 | Testing a dead backend | snix's own probe, never a client's request. Using a client request as the test cost ~9 × 502/min against a frozen backend (each waited the 5s timeout) |
 | Retrying the proxy's own 503s | Never retried |
 | A backend that freezes with its socket open | A primary beaten by a hedge counts as a health failure |
-| A healthy backend that stalls 5% of the time | Needs 3 lost races *in a row* to reach probation (~1 in 8,000) |
+| A healthy backend that stalls 5% of the time | Put on probation after 3 lost races in a row, but it passes the trial and isn't marked dead. With only two backends, hedging pauses during that trial |
 | A backend that's steadily slow | Never hedged: the 4× threshold is against its own normal |
 | A backend that suddenly gets slower | Short probation at most, until its normal catches up |
 | A backend coming back from dead | Cold start: limit at the floor, latency data cleared |
